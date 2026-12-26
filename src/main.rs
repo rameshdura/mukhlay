@@ -4,6 +4,7 @@ mod audio;
 mod config;
 mod hotkeys;
 mod model_manager;
+mod startup;
 mod stt;
 mod text_render;
 mod typer;
@@ -22,8 +23,10 @@ use std::thread;
 use std::time::Duration;
 use stt::IndicConformerStt;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use ui::{AppPhase, CaptureTarget, UiAction, UiState};
+
+const ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/icon.png");
 
 enum WorkerEvent {
     DownloadProgress(DownloadProgress),
@@ -44,12 +47,19 @@ struct MukhlayApp {
     tray_show_id: tray_icon::menu::MenuId,
     tray_toggle_id: tray_icon::menu::MenuId,
     tray_quit_id: tray_icon::menu::MenuId,
+    should_quit: bool,
 }
 
 impl MukhlayApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_devanagari_font(&cc.egui_ctx);
+        ui::apply_minimal_theme(&cc.egui_ctx);
+
         let config = AppConfig::load();
+        if let Err(e) = startup::set_launch_on_startup(config.launch_on_startup) {
+            log::warn!("Failed to sync startup registry entry: {e}");
+        }
+
         let model_paths = ModelPaths::resolve().expect("Failed to resolve model directory");
         let license_text = fs::read_to_string(&model_paths.license_txt).ok();
 
@@ -77,14 +87,15 @@ impl MukhlayApp {
         if initial_phase == AppPhase::LoadingModel {
             spawn_load_model(model_paths.clone(), worker_tx.clone(), cc.egui_ctx.clone());
         } else {
-            state.status_message = "Click 'Download / Verify Model' to fetch IndicConformer Nepali Large v1.1.0 (126 MB).".into();
+            state.status_message =
+                "Click 'Download Model' to fetch IndicConformer Nepali Large v1.1.0 (126 MB)."
+                    .into();
         }
 
-        // Setup system tray
         let menu = Menu::new();
         let show_item = MenuItem::new("Open Mukhlay Settings", true, None);
         let toggle_item = MenuItem::new("Start / Stop Listening", true, None);
-        let quit_item = MenuItem::new("Exit", true, None);
+        let quit_item = MenuItem::new("Exit Mukhlay", true, None);
         let tray_show_id = show_item.id().clone();
         let tray_toggle_id = toggle_item.id().clone();
         let tray_quit_id = quit_item.id().clone();
@@ -107,7 +118,18 @@ impl MukhlayApp {
             tray_show_id,
             tray_toggle_id,
             tray_quit_id,
+            should_quit: false,
         }
+    }
+
+    fn show_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_to_tray(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn start_listening(&mut self) {
@@ -119,7 +141,11 @@ impl MukhlayApp {
                 self.recorder = Some(rec);
                 self.state.listening_elapsed_secs = 0.0;
                 self.state.phase = AppPhase::Listening;
-                self.state.status_message = "Recording audio... Press Stop shortcut or wait 2 minutes.".into();
+                self.state.status_message =
+                    "Recording audio... Press Stop shortcut or wait 2 minutes.".into();
+                if let Some(tray) = &self._tray {
+                    let _ = tray.set_tooltip(Some("Mukhlay — Listening..."));
+                }
             }
             Err(err) => {
                 self.state.status_message = format!("Microphone error: {err}");
@@ -133,6 +159,9 @@ impl MukhlayApp {
         };
         self.state.phase = AppPhase::Transcribing;
         self.state.status_message = "Running IndicConformer STT...".into();
+        if let Some(tray) = &self._tray {
+            let _ = tray.set_tooltip(Some("Mukhlay — Transcribing..."));
+        }
 
         let stt_arc = match &self.stt {
             Some(s) => s.clone(),
@@ -149,7 +178,9 @@ impl MukhlayApp {
         thread::spawn(move || {
             let res = (|| -> Result<String> {
                 let samples = samples_res?;
-                let mut model = stt_arc.lock().map_err(|_| anyhow::anyhow!("Model lock poisoned"))?;
+                let mut model = stt_arc
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Model lock poisoned"))?;
                 model.transcribe(&samples)
             })();
             let _ = tx.send(WorkerEvent::Transcribed(res.map_err(|e| e.to_string())));
@@ -158,7 +189,10 @@ impl MukhlayApp {
     }
 
     fn trigger_download(&mut self, ctx: &egui::Context) {
-        if matches!(self.state.phase, AppPhase::DownloadingModel | AppPhase::LoadingModel) {
+        if matches!(
+            self.state.phase,
+            AppPhase::DownloadingModel | AppPhase::LoadingModel
+        ) {
             return;
         }
         self.state.phase = AppPhase::DownloadingModel;
@@ -193,6 +227,11 @@ impl MukhlayApp {
             toggle_mode: cfg.toggle_mode,
             suppress: cfg.suppress_hotkey,
         });
+        if cfg.launch_on_startup != self.state.config.launch_on_startup {
+            if let Err(e) = startup::set_launch_on_startup(cfg.launch_on_startup) {
+                self.state.status_message = format!("Failed to update startup setting: {e}");
+            }
+        }
         if let Err(e) = cfg.save() {
             self.state.status_message = format!("Failed to save config: {e}");
         }
@@ -202,12 +241,28 @@ impl MukhlayApp {
 
 impl eframe::App for MukhlayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Minimize to tray instead of quitting when window close button is clicked?
-        // Keep standard close or allow tray restore; we handle tray events below.
+        // Intercept window close button (X) to keep running in the system tray.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
+
+        // Tray icon left-click restores Settings window.
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = ev
+            {
+                self.show_window(ctx);
+            }
+        }
+
+        // Tray menu events.
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.tray_show_id {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.show_window(ctx);
             } else if ev.id == self.tray_toggle_id {
                 match self.state.phase {
                     AppPhase::Ready => self.start_listening(),
@@ -215,11 +270,12 @@ impl eframe::App for MukhlayApp {
                     _ => {}
                 }
             } else if ev.id == self.tray_quit_id {
+                self.should_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
-        // Poll hotkey events
+        // Poll hotkey events.
         while let Ok(ev) = self.hotkey_rx.try_recv() {
             match ev {
                 HotkeyEvent::StartPressed => match self.state.phase {
@@ -242,7 +298,7 @@ impl eframe::App for MukhlayApp {
             }
         }
 
-        // Poll background worker events
+        // Poll background worker events.
         while let Ok(ev) = self.worker_rx.try_recv() {
             match ev {
                 WorkerEvent::DownloadProgress(prog) => {
@@ -266,6 +322,9 @@ impl eframe::App for MukhlayApp {
                 }
                 WorkerEvent::Transcribed(res) => {
                     self.state.phase = AppPhase::Ready;
+                    if let Some(tray) = &self._tray {
+                        let _ = tray.set_tooltip(Some("Mukhlay — Nepali Voice Typing"));
+                    }
                     match res {
                         Ok(text) => {
                             self.state.last_transcript = text.clone();
@@ -289,7 +348,7 @@ impl eframe::App for MukhlayApp {
             }
         }
 
-        // Check 2-minute (auto_stop_seconds) auto-stop timer while listening
+        // Check 2-minute (auto_stop_seconds) auto-stop timer while listening.
         if self.state.phase == AppPhase::Listening {
             if let Some(rec) = &self.recorder {
                 let elapsed = rec.elapsed_secs();
@@ -300,7 +359,7 @@ impl eframe::App for MukhlayApp {
             }
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(150));
+            ctx.request_repaint_after(Duration::from_millis(120));
         }
 
         let actions = ui::render_main_ui(ctx, &mut self.state);
@@ -316,6 +375,11 @@ impl eframe::App for MukhlayApp {
                 UiAction::CancelCapture => self.hotkey_mgr.set_capturing(false),
                 UiAction::SaveConfig(cfg) => self.save_config(cfg),
                 UiAction::DownloadModel => self.trigger_download(ctx),
+                UiAction::HideToTray => self.hide_to_tray(ctx),
+                UiAction::QuitApp => {
+                    self.should_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
     }
@@ -354,24 +418,15 @@ fn spawn_load_model(paths: ModelPaths, tx: Sender<WorkerEvent>, ctx: egui::Conte
     });
 }
 
+fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(ICON_PNG_BYTES).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
 fn create_tray_icon(menu: Menu) -> Option<TrayIcon> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * size + x) * 4) as usize;
-            if dist <= 14.0 {
-                rgba[idx] = 35;
-                rgba[idx + 1] = 155;
-                rgba[idx + 2] = 140;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    let icon = Icon::from_rgba(rgba, size, size).ok()?;
+    let (rgba, w, h) = load_app_icon_rgba()?;
+    let icon = Icon::from_rgba(rgba, w, h).ok()?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Mukhlay — Nepali Voice Typing")
@@ -382,10 +437,23 @@ fn create_tray_icon(menu: Menu) -> Option<TrayIcon> {
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 560.0])
+        .with_min_inner_size([500.0, 480.0])
+        .with_visible(!start_minimized);
+
+    if let Some((rgba, w, h)) = load_app_icon_rgba() {
+        viewport = viewport.with_icon(Arc::new(egui::IconData {
+            rgba,
+            width: w,
+            height: h,
+        }));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 520.0])
-            .with_min_inner_size([480.0, 420.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

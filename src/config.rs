@@ -130,6 +130,10 @@ pub enum TypingMode {
     ClipboardPaste,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Shortcut to start voice typing (single key or combo). Default: F9.
@@ -148,6 +152,9 @@ pub struct AppConfig {
     pub typing_mode: TypingMode,
     /// Append a trailing space after each typed utterance.
     pub append_space: bool,
+    /// Launch automatically on Windows startup (default: true).
+    #[serde(default = "default_true")]
+    pub launch_on_startup: bool,
 }
 
 impl Default for AppConfig {
@@ -161,6 +168,7 @@ impl Default for AppConfig {
             input_device_name: None,
             typing_mode: TypingMode::SendInputUnicode,
             append_space: true,
+            launch_on_startup: true,
         }
     }
 }
