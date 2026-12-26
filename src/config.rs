@@ -166,6 +166,9 @@ pub struct AppConfig {
     /// UI theme preference (System, Dark, Light).
     #[serde(default)]
     pub theme_mode: ThemeMode,
+    /// Show floating animated waves pill near cursor while listening/transcribing.
+    #[serde(default = "default_true")]
+    pub show_floating_pill: bool,
 }
 
 impl Default for AppConfig {
@@ -181,6 +184,7 @@ impl Default for AppConfig {
             append_space: true,
             launch_on_startup: true,
             theme_mode: ThemeMode::System,
+            show_floating_pill: true,
         }
     }
 }

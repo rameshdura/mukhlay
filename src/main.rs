@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod caret;
 mod config;
 mod hotkeys;
 mod model_manager;
@@ -48,6 +49,7 @@ struct MukhlayApp {
     tray_toggle_id: tray_icon::menu::MenuId,
     tray_quit_id: tray_icon::menu::MenuId,
     should_quit: bool,
+    pill_pos_pt: Option<egui::Pos2>,
 }
 
 impl MukhlayApp {
@@ -118,6 +120,7 @@ impl MukhlayApp {
             tray_toggle_id,
             tray_quit_id,
             should_quit: false,
+            pill_pos_pt: None,
         }
     }
 
@@ -131,7 +134,7 @@ impl MukhlayApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn start_listening(&mut self) {
+    fn start_listening(&mut self, ctx: &egui::Context) {
         if self.state.phase != AppPhase::Ready {
             return;
         }
@@ -139,6 +142,10 @@ impl MukhlayApp {
             Ok(rec) => {
                 self.recorder = Some(rec);
                 self.state.listening_elapsed_secs = 0.0;
+                self.state.mic_level = 0.0;
+                let ppp = ctx.pixels_per_point().max(1.0);
+                let (px_x, px_y) = caret::get_pill_anchor_physical((136.0 * ppp) as i32, (34.0 * ppp) as i32);
+                self.pill_pos_pt = Some(egui::pos2(px_x as f32 / ppp, px_y as f32 / ppp));
                 self.state.phase = AppPhase::Listening;
                 self.state.status_message =
                     "Recording audio... Press Stop shortcut or wait 2 minutes.".into();
@@ -264,7 +271,7 @@ impl eframe::App for MukhlayApp {
                 self.show_window(ctx);
             } else if ev.id == self.tray_toggle_id {
                 match self.state.phase {
-                    AppPhase::Ready => self.start_listening(),
+                    AppPhase::Ready => self.start_listening(ctx),
                     AppPhase::Listening => self.stop_and_transcribe(ctx),
                     _ => {}
                 }
@@ -278,7 +285,7 @@ impl eframe::App for MukhlayApp {
         while let Ok(ev) = self.hotkey_rx.try_recv() {
             match ev {
                 HotkeyEvent::StartPressed => match self.state.phase {
-                    AppPhase::Ready => self.start_listening(),
+                    AppPhase::Ready => self.start_listening(ctx),
                     AppPhase::Listening if self.state.config.toggle_mode => {
                         self.stop_and_transcribe(ctx);
                     }
@@ -321,6 +328,8 @@ impl eframe::App for MukhlayApp {
                 }
                 WorkerEvent::Transcribed(res) => {
                     self.state.phase = AppPhase::Ready;
+                    self.state.mic_level = 0.0;
+                    self.pill_pos_pt = None;
                     if let Some(tray) = &self._tray {
                         let _ = tray.set_tooltip(Some("Mukhlay — Nepali Voice Typing"));
                     }
@@ -352,19 +361,46 @@ impl eframe::App for MukhlayApp {
             if let Some(rec) = &self.recorder {
                 let elapsed = rec.elapsed_secs();
                 self.state.listening_elapsed_secs = elapsed;
+                self.state.mic_level = rec.current_level();
                 if elapsed >= self.state.config.auto_stop_seconds as f32 {
                     self.stop_and_transcribe(ctx);
                 }
             }
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.state.phase == AppPhase::Transcribing {
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        if self.state.config.show_floating_pill
+            && matches!(self.state.phase, AppPhase::Listening | AppPhase::Transcribing)
+        {
+            let pos = self.pill_pos_pt.unwrap_or(egui::pos2(200.0, 200.0));
+            let phase = self.state.phase.clone();
+            let elapsed = self.state.listening_elapsed_secs;
+            let mic_level = self.state.mic_level;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("mukhlay_floating_pill"),
+                egui::ViewportBuilder::default()
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_always_on_top()
+                    .with_mouse_passthrough(true)
+                    .with_taskbar(false)
+                    .with_resizable(false)
+                    .with_inner_size([136.0, 34.0])
+                    .with_position(pos),
+                move |pill_ctx, _| {
+                    ui::render_floating_pill(pill_ctx, &phase, elapsed, mic_level);
+                },
+            );
         }
 
         let actions = ui::render_main_ui(ctx, &mut self.state);
         for action in actions {
             match action {
-                UiAction::StartListening => self.start_listening(),
+                UiAction::StartListening => self.start_listening(ctx),
                 UiAction::StopListening => self.stop_and_transcribe(ctx),
                 UiAction::BeginCapture(target) => {
                     if target != CaptureTarget::None {

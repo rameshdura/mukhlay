@@ -4,6 +4,7 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use rubato::{
     Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,6 +23,7 @@ pub fn list_input_devices() -> Vec<String> {
 pub struct AudioRecorder {
     _stream: Stream,
     buffer: Arc<Mutex<Vec<f32>>>,
+    level_bits: Arc<AtomicU32>,
     input_sample_rate: u32,
     started_at: Instant,
 }
@@ -50,6 +52,8 @@ impl AudioRecorder {
             input_sample_rate as usize * 15,
         )));
         let buf_clone = buffer.clone();
+        let level_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let level_clone = level_bits.clone();
 
         let err_fn = |err| {
             log::error!("Audio input stream error: {err}");
@@ -58,7 +62,7 @@ impl AudioRecorder {
         let stream = match sample_format {
             SampleFormat::F32 => device.build_input_stream(
                 &config,
-                move |data: &[f32], _| push_mono_f32(&buf_clone, data, channels),
+                move |data: &[f32], _| push_mono_f32(&buf_clone, &level_clone, data, channels),
                 err_fn,
                 None,
             )?,
@@ -66,7 +70,7 @@ impl AudioRecorder {
                 &config,
                 move |data: &[i16], _| {
                     let converted: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
-                    push_mono_f32(&buf_clone, &converted, channels);
+                    push_mono_f32(&buf_clone, &level_clone, &converted, channels);
                 },
                 err_fn,
                 None,
@@ -78,7 +82,7 @@ impl AudioRecorder {
                         .iter()
                         .map(|&s| (s as f32 - 32768.0) / 32768.0)
                         .collect();
-                    push_mono_f32(&buf_clone, &converted, channels);
+                    push_mono_f32(&buf_clone, &level_clone, &converted, channels);
                 },
                 err_fn,
                 None,
@@ -91,6 +95,7 @@ impl AudioRecorder {
         Ok(Self {
             _stream: stream,
             buffer,
+            level_bits,
             input_sample_rate,
             started_at: Instant::now(),
         })
@@ -98,6 +103,10 @@ impl AudioRecorder {
 
     pub fn elapsed_secs(&self) -> f32 {
         self.started_at.elapsed().as_secs_f32()
+    }
+
+    pub fn current_level(&self) -> f32 {
+        f32::from_bits(self.level_bits.load(Ordering::Relaxed))
     }
 
     pub fn stop(self) -> Result<Vec<f32>> {
@@ -119,18 +128,42 @@ impl AudioRecorder {
     }
 }
 
-fn push_mono_f32(buffer: &Arc<Mutex<Vec<f32>>>, data: &[f32], channels: usize) {
-    if channels == 0 {
+fn push_mono_f32(
+    buffer: &Arc<Mutex<Vec<f32>>>,
+    level_bits: &Arc<AtomicU32>,
+    data: &[f32],
+    channels: usize,
+) {
+    if channels == 0 || data.is_empty() {
         return;
     }
-    let mut guard = buffer.lock().unwrap();
-    if channels == 1 {
-        guard.extend_from_slice(data);
-    } else {
-        for frame in data.chunks_exact(channels) {
-            let sum: f32 = frame.iter().sum();
-            guard.push(sum / channels as f32);
+    let mut sum_sq = 0.0f32;
+    let mut count = 0usize;
+    {
+        let mut guard = buffer.lock().unwrap();
+        if channels == 1 {
+            guard.extend_from_slice(data);
+            for &s in data {
+                sum_sq += s * s;
+            }
+            count = data.len();
+        } else {
+            for frame in data.chunks_exact(channels) {
+                let sum: f32 = frame.iter().sum();
+                let mono = sum / channels as f32;
+                guard.push(mono);
+                sum_sq += mono * mono;
+                count += 1;
+            }
         }
+    }
+    if count > 0 {
+        let rms = (sum_sq / count as f32).sqrt();
+        // Scale speech RMS (~0.01..0.25) into 0.0..1.0 and smooth slightly.
+        let normalized = (rms * 6.5).clamp(0.0, 1.0);
+        let prev = f32::from_bits(level_bits.load(Ordering::Relaxed));
+        let smoothed = prev * 0.55 + normalized * 0.45;
+        level_bits.store(smoothed.to_bits(), Ordering::Relaxed);
     }
 }
 

@@ -38,6 +38,7 @@ pub struct UiState {
     pub phase: AppPhase,
     pub capture_target: CaptureTarget,
     pub listening_elapsed_secs: f32,
+    pub mic_level: f32,
     pub last_transcript: String,
     pub status_message: String,
     pub download_progress: Option<DownloadProgress>,
@@ -56,6 +57,7 @@ impl UiState {
             phase,
             capture_target: CaptureTarget::None,
             listening_elapsed_secs: 0.0,
+            mic_level: 0.0,
             last_transcript: String::new(),
             status_message: String::new(),
             download_progress: None,
@@ -511,6 +513,13 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     {
                         config_dirty = true;
                     }
+
+                    if ui
+                        .checkbox(&mut state.config.show_floating_pill, "Show floating voice waves pill below cursor")
+                        .changed()
+                    {
+                        config_dirty = true;
+                    }
                 });
 
                 ui.add_space(10.0);
@@ -606,4 +615,82 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
     }
 
     actions
+}
+
+pub fn render_floating_pill(ctx: &egui::Context, phase: &AppPhase, elapsed_secs: f32, mic_level: f32) {
+    let time = ctx.input(|i| i.time) as f32;
+    let is_transcribing = *phase == AppPhase::Transcribing;
+    let speaking = mic_level > 0.08;
+
+    let bg = egui::Color32::from_rgba_unmultiplied(15, 20, 29, 238);
+    let border_color = if is_transcribing {
+        egui::Color32::from_rgb(168, 85, 247)
+    } else if speaking {
+        egui::Color32::from_rgb(16, 185, 129)
+    } else {
+        egui::Color32::from_rgb(60, 72, 92)
+    };
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ctx, |ui| {
+            let rect = ui.max_rect().shrink(1.5);
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                egui::CornerRadius::same(16),
+                bg,
+                egui::Stroke::new(1.2_f32, border_color),
+                egui::StrokeKind::Inside,
+            );
+
+            // 7 animated vertical wave bars
+            let bar_count = 7usize;
+            let bar_w = 3.5f32;
+            let gap = 3.5f32;
+            let start_x = rect.left() + 14.0;
+            let center_y = rect.center().y;
+            let max_h = 18.0f32;
+
+            for i in 0..bar_count {
+                let phase_offset = i as f32 * 0.75;
+                let wave = if is_transcribing {
+                    0.35 + 0.45 * ((time * 6.0 + phase_offset).sin() * 0.5 + 0.5)
+                } else {
+                    let env = 1.0 - ((i as f32 - 3.0).abs() / 4.0) * 0.35;
+                    let idle = 0.16 + 0.08 * ((time * 3.0 + phase_offset).sin() * 0.5 + 0.5);
+                    let active = mic_level * env * (0.65 + 0.35 * ((time * 14.0 + phase_offset).sin() * 0.5 + 0.5));
+                    (idle + active).clamp(0.15, 1.0)
+                };
+
+                let h = (wave * max_h).max(3.5);
+                let x = start_x + i as f32 * (bar_w + gap);
+                let bar_rect = egui::Rect::from_center_size(
+                    egui::pos2(x + bar_w * 0.5, center_y),
+                    egui::vec2(bar_w, h),
+                );
+                let bar_color = if is_transcribing {
+                    egui::Color32::from_rgb(192, 132, 252)
+                } else if speaking {
+                    egui::Color32::from_rgb(52, 211, 153)
+                } else {
+                    egui::Color32::from_rgb(148, 163, 184)
+                };
+                painter.rect_filled(bar_rect, egui::CornerRadius::same(2), bar_color);
+            }
+
+            let label = if is_transcribing {
+                "...".to_string()
+            } else {
+                let secs = elapsed_secs as u64;
+                format!("{}:{:02}", secs / 60, secs % 60)
+            };
+            painter.text(
+                egui::pos2(rect.right() - 12.0, center_y),
+                egui::Align2::RIGHT_CENTER,
+                label,
+                egui::FontId::monospace(11.5),
+                egui::Color32::from_rgb(226, 232, 240),
+            );
+        });
 }
