@@ -130,6 +130,14 @@ pub enum TypingMode {
     ClipboardPaste,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -155,6 +163,9 @@ pub struct AppConfig {
     /// Launch automatically on Windows startup (default: true).
     #[serde(default = "default_true")]
     pub launch_on_startup: bool,
+    /// UI theme preference (System, Dark, Light).
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
 }
 
 impl Default for AppConfig {
@@ -169,6 +180,7 @@ impl Default for AppConfig {
             typing_mode: TypingMode::SendInputUnicode,
             append_space: true,
             launch_on_startup: true,
+            theme_mode: ThemeMode::System,
         }
     }
 }

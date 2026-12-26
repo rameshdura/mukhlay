@@ -53,9 +53,8 @@ struct MukhlayApp {
 impl MukhlayApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_devanagari_font(&cc.egui_ctx);
-        ui::apply_minimal_theme(&cc.egui_ctx);
-
         let config = AppConfig::load();
+        ui::apply_minimal_theme(&cc.egui_ctx, config.theme_mode);
         if let Err(e) = startup::set_launch_on_startup(config.launch_on_startup) {
             log::warn!("Failed to sync startup registry entry: {e}");
         }

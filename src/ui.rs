@@ -1,5 +1,5 @@
 use crate::audio;
-use crate::config::{AppConfig, Shortcut, TypingMode};
+use crate::config::{AppConfig, Shortcut, ThemeMode, TypingMode};
 use crate::model_manager::DownloadProgress;
 use crate::text_render::ShapedTextRenderer;
 use eframe::egui;
@@ -46,7 +46,7 @@ pub struct UiState {
     pub show_license: bool,
     pub shaped_renderer: ShapedTextRenderer,
     pub preview_texture: Option<egui::TextureHandle>,
-    pub preview_cache_key: (String, u32),
+    pub preview_cache_key: (String, u32, bool),
 }
 
 impl UiState {
@@ -64,7 +64,7 @@ impl UiState {
             show_license: false,
             shaped_renderer: ShapedTextRenderer::new(),
             preview_texture: None,
-            preview_cache_key: (String::new(), 0),
+            preview_cache_key: (String::new(), 0, true),
         }
     }
 
@@ -85,36 +85,93 @@ impl UiState {
     }
 }
 
-pub fn apply_minimal_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    let bg = egui::Color32::from_rgb(17, 20, 27);
-    let panel = egui::Color32::from_rgb(24, 29, 39);
-    let widget_bg = egui::Color32::from_rgb(33, 40, 54);
-    let widget_hover = egui::Color32::from_rgb(44, 53, 70);
-    let border = egui::Color32::from_rgb(45, 54, 72);
-    let accent = egui::Color32::from_rgb(16, 185, 129);
+struct ThemePalette {
+    is_dark: bool,
+    bg: egui::Color32,
+    card: egui::Color32,
+    border: egui::Color32,
+    widget_bg: egui::Color32,
+    widget_hover: egui::Color32,
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    accent: egui::Color32,
+    accent_fg: egui::Color32,
+}
 
-    visuals.window_fill = bg;
-    visuals.panel_fill = bg;
-    visuals.extreme_bg_color = panel;
-    visuals.faint_bg_color = panel;
-    visuals.selection.bg_fill = accent.gamma_multiply(0.35);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, accent);
+impl ThemePalette {
+    fn from_dark(is_dark: bool) -> Self {
+        if is_dark {
+            Self {
+                is_dark: true,
+                bg: egui::Color32::from_rgb(17, 20, 27),
+                card: egui::Color32::from_rgb(24, 29, 39),
+                border: egui::Color32::from_rgb(45, 54, 72),
+                widget_bg: egui::Color32::from_rgb(33, 40, 54),
+                widget_hover: egui::Color32::from_rgb(44, 53, 70),
+                text_primary: egui::Color32::from_rgb(241, 245, 249),
+                text_muted: egui::Color32::from_rgb(148, 163, 184),
+                accent: egui::Color32::from_rgb(16, 185, 129),
+                accent_fg: egui::Color32::from_rgb(5, 46, 22),
+            }
+        } else {
+            Self {
+                is_dark: false,
+                bg: egui::Color32::from_rgb(243, 246, 250),
+                card: egui::Color32::from_rgb(255, 255, 255),
+                border: egui::Color32::from_rgb(214, 222, 234),
+                widget_bg: egui::Color32::from_rgb(233, 238, 246),
+                widget_hover: egui::Color32::from_rgb(220, 228, 240),
+                text_primary: egui::Color32::from_rgb(15, 23, 42),
+                text_muted: egui::Color32::from_rgb(71, 85, 105),
+                accent: egui::Color32::from_rgb(5, 150, 105),
+                accent_fg: egui::Color32::WHITE,
+            }
+        }
+    }
+}
 
-    visuals.widgets.noninteractive.bg_fill = panel;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+pub fn apply_minimal_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let pref = match mode {
+        ThemeMode::System => egui::ThemePreference::System,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::Light => egui::ThemePreference::Light,
+    };
+    ctx.set_theme(pref);
+    let is_dark = ctx.theme() == egui::Theme::Dark;
+
+    let p = ThemePalette::from_dark(is_dark);
+    let mut visuals = if is_dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    visuals.window_fill = p.bg;
+    visuals.panel_fill = p.bg;
+    visuals.extreme_bg_color = p.card;
+    visuals.faint_bg_color = p.widget_bg;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.selection.bg_fill = p.accent.gamma_multiply(0.30);
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+
+    visuals.widgets.noninteractive.bg_fill = p.card;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = widget_bg;
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, border);
+    visuals.widgets.inactive.bg_fill = p.widget_bg;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.hovered.bg_fill = widget_hover;
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.widgets.hovered.bg_fill = p.widget_hover;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.active.bg_fill = accent.gamma_multiply(0.25);
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent);
+    visuals.widgets.active.bg_fill = p.accent.gamma_multiply(0.22);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
 
     ctx.set_visuals(visuals);
@@ -125,22 +182,65 @@ pub fn apply_minimal_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn card_frame() -> egui::Frame {
+fn card_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
-        .fill(egui::Color32::from_rgb(24, 29, 39))
-        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 50, 66)))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::same(14))
 }
 
+fn status_pill_colors(phase: &AppPhase, is_dark: bool) -> (egui::Color32, egui::Color32, String) {
+    match phase {
+        AppPhase::ModelMissing => (
+            if is_dark { egui::Color32::from_rgb(66, 44, 18) } else { egui::Color32::from_rgb(254, 243, 199) },
+            if is_dark { egui::Color32::from_rgb(251, 191, 36) } else { egui::Color32::from_rgb(146, 64, 14) },
+            "Model Missing".to_string(),
+        ),
+        AppPhase::DownloadingModel => (
+            if is_dark { egui::Color32::from_rgb(23, 47, 79) } else { egui::Color32::from_rgb(219, 234, 254) },
+            if is_dark { egui::Color32::from_rgb(96, 165, 250) } else { egui::Color32::from_rgb(30, 64, 175) },
+            "Downloading...".to_string(),
+        ),
+        AppPhase::LoadingModel => (
+            if is_dark { egui::Color32::from_rgb(23, 47, 79) } else { egui::Color32::from_rgb(219, 234, 254) },
+            if is_dark { egui::Color32::from_rgb(96, 165, 250) } else { egui::Color32::from_rgb(30, 64, 175) },
+            "Loading...".to_string(),
+        ),
+        AppPhase::Ready => (
+            if is_dark { egui::Color32::from_rgb(16, 56, 44) } else { egui::Color32::from_rgb(209, 250, 229) },
+            if is_dark { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(6, 95, 70) },
+            "Ready".to_string(),
+        ),
+        AppPhase::Listening => (
+            if is_dark { egui::Color32::from_rgb(76, 24, 30) } else { egui::Color32::from_rgb(254, 226, 226) },
+            if is_dark { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(153, 27, 27) },
+            "Listening".to_string(),
+        ),
+        AppPhase::Transcribing => (
+            if is_dark { egui::Color32::from_rgb(53, 33, 79) } else { egui::Color32::from_rgb(243, 232, 255) },
+            if is_dark { egui::Color32::from_rgb(192, 132, 252) } else { egui::Color32::from_rgb(107, 33, 168) },
+            "Transcribing...".to_string(),
+        ),
+        AppPhase::Error(_) => (
+            if is_dark { egui::Color32::from_rgb(76, 24, 30) } else { egui::Color32::from_rgb(254, 226, 226) },
+            if is_dark { egui::Color32::from_rgb(248, 113, 113) } else { egui::Color32::from_rgb(153, 27, 27) },
+            "Error".to_string(),
+        ),
+    }
+}
+
 pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction> {
+    apply_minimal_theme(ctx, state.config.theme_mode);
+    let p = ThemePalette::from_dark(ctx.style().visuals.dark_mode);
+
     let mut actions = Vec::new();
     let mut config_dirty = false;
 
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
-                .fill(egui::Color32::from_rgb(17, 20, 27))
+                .fill(p.bg)
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
@@ -151,12 +251,12 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         egui::RichText::new("Mukhlay")
                             .size(20.0)
                             .strong()
-                            .color(egui::Color32::WHITE),
+                            .color(p.text_primary),
                     );
                     ui.label(
                         egui::RichText::new("Nepali Voice Typing • IndicConformer v1.1.0")
                             .size(12.0)
-                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                            .color(p.text_muted),
                     );
                 });
 
@@ -164,9 +264,9 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     match state.phase {
                         AppPhase::Ready => {
                             let btn = egui::Button::new(
-                                egui::RichText::new("Start Listening").strong().color(egui::Color32::BLACK),
+                                egui::RichText::new("Start Listening").strong().color(p.accent_fg),
                             )
-                            .fill(egui::Color32::from_rgb(16, 185, 129));
+                            .fill(p.accent);
                             if ui.add(btn).clicked() {
                                 actions.push(UiAction::StartListening);
                             }
@@ -175,7 +275,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             let btn = egui::Button::new(
                                 egui::RichText::new("Stop & Transcribe").strong().color(egui::Color32::WHITE),
                             )
-                            .fill(egui::Color32::from_rgb(220, 60, 60));
+                            .fill(egui::Color32::from_rgb(220, 38, 38));
                             if ui.add(btn).clicked() {
                                 actions.push(UiAction::StopListening);
                             }
@@ -183,53 +283,18 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         _ => {}
                     }
 
-                    let (pill_bg, pill_fg, pill_text) = match &state.phase {
-                        AppPhase::ModelMissing => (
-                            egui::Color32::from_rgb(66, 44, 18),
-                            egui::Color32::from_rgb(251, 191, 36),
-                            "Model Missing".to_string(),
-                        ),
-                        AppPhase::DownloadingModel => (
-                            egui::Color32::from_rgb(23, 47, 79),
-                            egui::Color32::from_rgb(96, 165, 250),
-                            "Downloading...".to_string(),
-                        ),
-                        AppPhase::LoadingModel => (
-                            egui::Color32::from_rgb(23, 47, 79),
-                            egui::Color32::from_rgb(96, 165, 250),
-                            "Loading...".to_string(),
-                        ),
-                        AppPhase::Ready => (
-                            egui::Color32::from_rgb(16, 56, 44),
-                            egui::Color32::from_rgb(52, 211, 153),
-                            "Ready".to_string(),
-                        ),
-                        AppPhase::Listening => {
-                            let secs = state.listening_elapsed_secs as u64;
-                            let max_secs = state.config.auto_stop_seconds;
-                            (
-                                egui::Color32::from_rgb(76, 24, 30),
-                                egui::Color32::from_rgb(248, 113, 113),
-                                format!(
-                                    "Listening {:02}:{:02} / {:02}:{:02}",
-                                    secs / 60,
-                                    secs % 60,
-                                    max_secs / 60,
-                                    max_secs % 60
-                                ),
-                            )
-                        }
-                        AppPhase::Transcribing => (
-                            egui::Color32::from_rgb(53, 33, 79),
-                            egui::Color32::from_rgb(192, 132, 252),
-                            "Transcribing...".to_string(),
-                        ),
-                        AppPhase::Error(_) => (
-                            egui::Color32::from_rgb(76, 24, 30),
-                            egui::Color32::from_rgb(248, 113, 113),
-                            "Error".to_string(),
-                        ),
-                    };
+                    let (pill_bg, pill_fg, mut pill_text) = status_pill_colors(&state.phase, p.is_dark);
+                    if state.phase == AppPhase::Listening {
+                        let secs = state.listening_elapsed_secs as u64;
+                        let max_secs = state.config.auto_stop_seconds;
+                        pill_text = format!(
+                            "Listening {:02}:{:02} / {:02}:{:02}",
+                            secs / 60,
+                            secs % 60,
+                            max_secs / 60,
+                            max_secs % 60
+                        );
+                    }
 
                     egui::Frame::new()
                         .fill(pill_bg)
@@ -266,23 +331,26 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 // Shortcuts Card
-                card_frame().show(ui, |ui| {
+                card_frame(&p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(egui::RichText::new("Shortcuts").strong().size(13.5));
+                    ui.label(egui::RichText::new("Shortcuts").strong().size(13.5).color(p.text_primary));
                     ui.add_space(4.0);
 
                     egui::Grid::new("shortcuts_grid")
                         .num_columns(2)
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label("Start Voice Typing");
+                            ui.label(egui::RichText::new("Start Voice Typing").color(p.text_primary));
                             let start_label = if state.capture_target == CaptureTarget::Start {
                                 "Press any key or combo...".to_string()
                             } else {
                                 state.config.start_shortcut.display_name()
                             };
                             if ui
-                                .add(egui::Button::new(egui::RichText::new(start_label).monospace()).min_size(egui::vec2(160.0, 26.0)))
+                                .add(
+                                    egui::Button::new(egui::RichText::new(start_label).monospace().color(p.text_primary))
+                                        .min_size(egui::vec2(160.0, 26.0)),
+                                )
                                 .clicked()
                             {
                                 if state.capture_target == CaptureTarget::Start {
@@ -295,7 +363,12 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             }
                             ui.end_row();
 
-                            ui.add_enabled(!state.config.toggle_mode, egui::Label::new("Stop & Transcribe"));
+                            let stop_label_color = if state.config.toggle_mode {
+                                p.text_muted
+                            } else {
+                                p.text_primary
+                            };
+                            ui.label(egui::RichText::new("Stop & Transcribe").color(stop_label_color));
                             ui.add_enabled_ui(!state.config.toggle_mode, |ui| {
                                 let stop_label = if state.capture_target == CaptureTarget::Stop {
                                     "Press any key or combo...".to_string()
@@ -303,7 +376,10 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                                     state.config.stop_shortcut.display_name()
                                 };
                                 if ui
-                                    .add(egui::Button::new(egui::RichText::new(stop_label).monospace()).min_size(egui::vec2(160.0, 26.0)))
+                                    .add(
+                                        egui::Button::new(egui::RichText::new(stop_label).monospace().color(stop_label_color))
+                                            .min_size(egui::vec2(160.0, 26.0)),
+                                    )
                                     .clicked()
                                 {
                                     if state.capture_target == CaptureTarget::Stop {
@@ -317,7 +393,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             });
                             ui.end_row();
 
-                            ui.label("Auto-Stop Timeout");
+                            ui.label(egui::RichText::new("Auto-Stop Timeout").color(p.text_primary));
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(egui::DragValue::new(&mut state.config.auto_stop_seconds).range(10..=120).suffix(" s"))
@@ -325,7 +401,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                                 {
                                     config_dirty = true;
                                 }
-                                ui.label(egui::RichText::new("(max 120s / 2 min)").small().color(egui::Color32::from_rgb(148, 163, 184)));
+                                ui.label(egui::RichText::new("(max 120s / 2 min)").small().color(p.text_muted));
                             });
                             ui.end_row();
                         });
@@ -348,13 +424,13 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                 ui.add_space(10.0);
 
                 // Audio, Typing & Startup Card
-                card_frame().show(ui, |ui| {
+                card_frame(&p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(egui::RichText::new("Audio & System").strong().size(13.5));
+                    ui.label(egui::RichText::new("Audio & System").strong().size(13.5).color(p.text_primary));
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        ui.label("Microphone");
+                        ui.label(egui::RichText::new("Microphone").color(p.text_primary));
                         let selected_name = state
                             .config
                             .input_device_name
@@ -385,7 +461,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label("Typing Mode");
+                        ui.label(egui::RichText::new("Typing Mode").color(p.text_primary));
                         if ui
                             .radio_value(&mut state.config.typing_mode, TypingMode::SendInputUnicode, "SendInput Unicode")
                             .changed()
@@ -394,6 +470,28 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         }
                         if ui
                             .radio_value(&mut state.config.typing_mode, TypingMode::ClipboardPaste, "Clipboard Paste")
+                            .changed()
+                        {
+                            config_dirty = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Theme").color(p.text_primary));
+                        if ui
+                            .radio_value(&mut state.config.theme_mode, ThemeMode::System, "System")
+                            .changed()
+                        {
+                            config_dirty = true;
+                        }
+                        if ui
+                            .radio_value(&mut state.config.theme_mode, ThemeMode::Dark, "Dark")
+                            .changed()
+                        {
+                            config_dirty = true;
+                        }
+                        if ui
+                            .radio_value(&mut state.config.theme_mode, ThemeMode::Light, "Light")
                             .changed()
                         {
                             config_dirty = true;
@@ -418,10 +516,10 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                 ui.add_space(10.0);
 
                 // Preview Card
-                card_frame().show(ui, |ui| {
+                card_frame(&p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Last Transcription").strong().size(13.5));
+                        ui.label(egui::RichText::new("Last Transcription").strong().size(13.5).color(p.text_primary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Model / License").clicked() {
                                 state.show_license = !state.show_license;
@@ -438,21 +536,20 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     if state.last_transcript.is_empty() {
                         ui.label(
                             egui::RichText::new("Press your Start shortcut, speak Nepali, then press Stop (or wait 2 min).")
-                                .color(egui::Color32::from_rgb(148, 163, 184))
+                                .color(p.text_muted)
                                 .size(13.0),
                         );
                     } else {
                         let ppp = ctx.pixels_per_point();
                         let avail_w_pt = ui.available_width().max(100.0);
                         let avail_w_px = (avail_w_pt * ppp).round() as u32;
-                        let key = (state.last_transcript.clone(), avail_w_px);
+                        let key = (state.last_transcript.clone(), avail_w_px, p.is_dark);
                         if state.preview_cache_key != key || state.preview_texture.is_none() {
-                            let text_color = egui::Color32::from_rgb(241, 245, 249);
                             let img = state.shaped_renderer.render_to_color_image(
                                 &state.last_transcript,
                                 avail_w_px as f32,
                                 19.0 * ppp,
-                                text_color,
+                                p.text_primary,
                             );
                             let tex = ctx.load_texture("transcript_preview", img, egui::TextureOptions::LINEAR);
                             state.preview_texture = Some(tex);
@@ -473,7 +570,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         });
                         if let Some(lic) = &state.license_text {
                             egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                                ui.monospace(lic);
+                                ui.label(egui::RichText::new(lic).monospace().color(p.text_muted));
                             });
                         }
                     }
@@ -491,7 +588,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                 ui.label(
                     egui::RichText::new(msg)
                         .size(11.5)
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                        .color(p.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Quit").clicked() {
