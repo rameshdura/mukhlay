@@ -18,6 +18,7 @@ use eframe::egui;
 use hotkeys::{HotkeyConfig, HotkeyEvent, HotkeyManager};
 use model_manager::{DownloadProgress, ModelPaths};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -33,6 +34,7 @@ enum WorkerEvent {
     DownloadProgress(DownloadProgress),
     ModelReady(Result<IndicConformerStt, String>),
     Transcribed(Result<String, String>),
+    TrayToggleListening,
 }
 
 struct MukhlayApp {
@@ -45,10 +47,7 @@ struct MukhlayApp {
     recorder: Option<AudioRecorder>,
     model_paths: ModelPaths,
     _tray: Option<TrayIcon>,
-    tray_show_id: tray_icon::menu::MenuId,
-    tray_toggle_id: tray_icon::menu::MenuId,
-    tray_quit_id: tray_icon::menu::MenuId,
-    should_quit: bool,
+    should_quit: Arc<AtomicBool>,
     pill_pos_pt: Option<egui::Pos2>,
 }
 
@@ -65,6 +64,7 @@ impl MukhlayApp {
         let license_text = fs::read_to_string(&model_paths.license_txt).ok();
 
         let (hotkey_tx, hotkey_rx) = mpsc::channel();
+        let wake_ctx = cc.egui_ctx.clone();
         let hotkey_mgr = HotkeyManager::start(
             HotkeyConfig {
                 start: config.start_shortcut.clone(),
@@ -73,6 +73,7 @@ impl MukhlayApp {
                 suppress: config.suppress_hotkey,
             },
             hotkey_tx,
+            Arc::new(move || wake_ctx.request_repaint()),
         );
 
         let (worker_tx, worker_rx) = mpsc::channel();
@@ -105,6 +106,53 @@ impl MukhlayApp {
         let _ = menu.append(&quit_item);
 
         let tray = create_tray_icon(menu);
+        let should_quit = Arc::new(AtomicBool::new(false));
+
+        // Dedicated tray menu listener so Exit & Open work instantly even when window is hidden.
+        {
+            let ctx_menu = cc.egui_ctx.clone();
+            let quit_flag = should_quit.clone();
+            let worker_tx_menu = worker_tx.clone();
+            thread::spawn(move || {
+                while let Ok(ev) = MenuEvent::receiver().recv() {
+                    if ev.id == tray_show_id {
+                        ctx_menu.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_menu.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx_menu.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx_menu.request_repaint();
+                    } else if ev.id == tray_toggle_id {
+                        let _ = worker_tx_menu.send(WorkerEvent::TrayToggleListening);
+                        ctx_menu.request_repaint();
+                    } else if ev.id == tray_quit_id {
+                        quit_flag.store(true, Ordering::SeqCst);
+                        ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx_menu.request_repaint();
+                        thread::sleep(Duration::from_millis(150));
+                        std::process::exit(0);
+                    }
+                }
+            });
+        }
+
+        // Dedicated tray icon click listener.
+        {
+            let ctx_tray = cc.egui_ctx.clone();
+            thread::spawn(move || {
+                while let Ok(ev) = TrayIconEvent::receiver().recv() {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx_tray.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        ctx_tray.request_repaint();
+                    }
+                }
+            });
+        }
 
         Self {
             state,
@@ -116,10 +164,7 @@ impl MukhlayApp {
             recorder: None,
             model_paths,
             _tray: tray,
-            tray_show_id,
-            tray_toggle_id,
-            tray_quit_id,
-            should_quit: false,
+            should_quit,
             pill_pos_pt: None,
         }
     }
@@ -248,37 +293,9 @@ impl MukhlayApp {
 impl eframe::App for MukhlayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Intercept window close button (X) to keep running in the system tray.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.hide_to_tray(ctx);
-        }
-
-        // Tray icon left-click restores Settings window.
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                self.show_window(ctx);
-            }
-        }
-
-        // Tray menu events.
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.tray_show_id {
-                self.show_window(ctx);
-            } else if ev.id == self.tray_toggle_id {
-                match self.state.phase {
-                    AppPhase::Ready => self.start_listening(ctx),
-                    AppPhase::Listening => self.stop_and_transcribe(ctx),
-                    _ => {}
-                }
-            } else if ev.id == self.tray_quit_id {
-                self.should_quit = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
         }
 
         // Poll hotkey events.
@@ -326,6 +343,11 @@ impl eframe::App for MukhlayApp {
                         }
                     }
                 }
+                WorkerEvent::TrayToggleListening => match self.state.phase {
+                    AppPhase::Ready => self.start_listening(ctx),
+                    AppPhase::Listening => self.stop_and_transcribe(ctx),
+                    _ => {}
+                },
                 WorkerEvent::Transcribed(res) => {
                     self.state.phase = AppPhase::Ready;
                     self.state.mic_level = 0.0;
@@ -412,8 +434,12 @@ impl eframe::App for MukhlayApp {
                 UiAction::DownloadModel => self.trigger_download(ctx),
                 UiAction::HideToTray => self.hide_to_tray(ctx),
                 UiAction::QuitApp => {
-                    self.should_quit = true;
+                    self.should_quit.store(true, Ordering::SeqCst);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    thread::spawn(|| {
+                        thread::sleep(Duration::from_millis(150));
+                        std::process::exit(0);
+                    });
                 }
             }
         }

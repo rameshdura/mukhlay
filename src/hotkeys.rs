@@ -35,6 +35,7 @@ struct HookState {
     pressed_vks: HashSet<u32>,
     pending_modifier_tap: Option<u32>,
     tx: Sender<HotkeyEvent>,
+    wake_ui: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 static HOOK_STATE: OnceLock<Arc<Mutex<HookState>>> = OnceLock::new();
@@ -44,7 +45,11 @@ pub struct HotkeyManager {
 }
 
 impl HotkeyManager {
-    pub fn start(initial: HotkeyConfig, tx: Sender<HotkeyEvent>) -> Self {
+    pub fn start(
+        initial: HotkeyConfig,
+        tx: Sender<HotkeyEvent>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let state = HOOK_STATE
             .get_or_init(|| {
                 Arc::new(Mutex::new(HookState {
@@ -53,6 +58,7 @@ impl HotkeyManager {
                     pressed_vks: HashSet::new(),
                     pending_modifier_tap: None,
                     tx: tx.clone(),
+                    wake_ui: Some(wake_ui.clone()),
                 }))
             })
             .clone();
@@ -61,6 +67,7 @@ impl HotkeyManager {
             let mut guard = state.lock().unwrap();
             guard.config = initial;
             guard.tx = tx;
+            guard.wake_ui = Some(wake_ui);
         }
 
         thread::Builder::new()
@@ -156,15 +163,24 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             state.capturing = false;
                             let captured = Shortcut::combo(ctrl, alt, shift, win, vk);
                             let _ = state.tx.send(HotkeyEvent::Captured(captured));
+                            if let Some(wake) = &state.wake_ui {
+                                wake();
+                            }
                         }
                         suppress = true;
                     } else if matches_shortcut(&state.config.start, vk, ctrl, alt, shift, win) {
                         let _ = state.tx.send(HotkeyEvent::StartPressed);
+                        if let Some(wake) = &state.wake_ui {
+                            wake();
+                        }
                         suppress = state.config.suppress;
                     } else if !state.config.toggle_mode
                         && matches_shortcut(&state.config.stop, vk, ctrl, alt, shift, win)
                     {
                         let _ = state.tx.send(HotkeyEvent::StopPressed);
+                        if let Some(wake) = &state.wake_ui {
+                            wake();
+                        }
                         suppress = state.config.suppress;
                     }
                 } else if state.capturing {
@@ -177,6 +193,9 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         if mod_vk == vk {
                             state.capturing = false;
                             let _ = state.tx.send(HotkeyEvent::Captured(Shortcut::single(vk)));
+                            if let Some(wake) = &state.wake_ui {
+                                wake();
+                            }
                         }
                     }
                     suppress = true;
