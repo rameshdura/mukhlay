@@ -634,13 +634,13 @@ pub fn render_floating_pill(ctx: &egui::Context, phase: &AppPhase, elapsed_secs:
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            let rect = ui.max_rect().shrink(1.5);
+            let rect = ui.max_rect();
             let painter = ui.painter();
             painter.rect(
                 rect,
-                egui::CornerRadius::same(16),
+                egui::CornerRadius::ZERO,
                 bg,
-                egui::Stroke::new(1.2_f32, border_color),
+                egui::Stroke::new(1.5_f32, border_color),
                 egui::StrokeKind::Inside,
             );
 

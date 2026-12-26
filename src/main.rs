@@ -384,7 +384,7 @@ impl eframe::App for MukhlayApp {
                 egui::ViewportId::from_hash_of("mukhlay_floating_pill"),
                 egui::ViewportBuilder::default()
                     .with_decorations(false)
-                    .with_transparent(true)
+                    .with_transparent(false)
                     .with_always_on_top()
                     .with_mouse_passthrough(true)
                     .with_taskbar(false)
