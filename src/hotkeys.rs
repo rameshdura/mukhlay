@@ -22,7 +22,12 @@ pub struct HotkeyManager {
     inner: win_impl::HotkeyManagerInner,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub struct HotkeyManager {
+    inner: mac_impl::HotkeyManagerInner,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct HotkeyManager;
 
 impl HotkeyManager {
@@ -38,11 +43,16 @@ impl HotkeyManager {
             }
         }
         #[cfg(not(windows))]
+        #[cfg(not(target_os = "macos"))]
         {
             let _ = (initial, tx, wake_ui);
-            // TODO(macos): Implement global keyboard hook via CGEventTap
-            // (requires Accessibility permission in System Settings).
             Self
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: mac_impl::HotkeyManagerInner::start(initial, tx, wake_ui),
+            }
         }
     }
 
@@ -50,14 +60,226 @@ impl HotkeyManager {
         #[cfg(windows)]
         self.inner.update_config(config);
         #[cfg(not(windows))]
+        #[cfg(not(target_os = "macos"))]
         let _ = config;
+        #[cfg(target_os = "macos")]
+        self.inner.update_config(config);
     }
 
     pub fn set_capturing(&self, capturing: bool) {
         #[cfg(windows)]
         self.inner.set_capturing(capturing);
         #[cfg(not(windows))]
+        #[cfg(not(target_os = "macos"))]
         let _ = capturing;
+        #[cfg(target_os = "macos")]
+        self.inner.set_capturing(capturing);
+    }
+
+    /// macOS: (re)start the global shortcut tap if it is not running, e.g.
+    /// after the user grants Input Monitoring / Accessibility. No-op when
+    /// the tap is already alive, and on other platforms.
+    pub fn ensure_running(&self) {
+        #[cfg(target_os = "macos")]
+        self.inner.ensure_running();
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_impl {
+    use super::{HotkeyConfig, HotkeyEvent};
+    use crate::config::Shortcut;
+    use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+    use core_graphics::event::{
+        CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+        CGEventType, EventField,
+    };
+    use core_foundation::base::TCFType;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapEnable(tap: *const c_void, enable: bool);
+    }
+
+    /// True while the tap thread's run loop is alive. Guards against
+    /// installing a second tap (which would deliver every shortcut twice)
+    /// and lets `ensure_running` retry after a permission grant.
+    static TAP_RUNNING: AtomicBool = AtomicBool::new(false);
+    /// CFMachPortRef of the live tap, kept so the callback can re-enable
+    /// the tap after macOS disables it (timeout / user input).
+    static TAP_PORT: AtomicUsize = AtomicUsize::new(0);
+
+    struct HookState {
+        config: HotkeyConfig,
+        capturing: bool,
+        tx: Sender<HotkeyEvent>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    static HOOK_STATE: OnceLock<Arc<Mutex<HookState>>> = OnceLock::new();
+
+    pub struct HotkeyManagerInner {
+        state: Arc<Mutex<HookState>>,
+    }
+
+    impl HotkeyManagerInner {
+        pub fn start(
+            initial: HotkeyConfig,
+            tx: Sender<HotkeyEvent>,
+            wake_ui: Arc<dyn Fn() + Send + Sync>,
+        ) -> Self {
+            let state = HOOK_STATE
+                .get_or_init(|| {
+                    Arc::new(Mutex::new(HookState {
+                        config: initial.clone(),
+                        capturing: false,
+                        tx: tx.clone(),
+                        wake_ui: wake_ui.clone(),
+                    }))
+                })
+                .clone();
+            if let Ok(mut guard) = state.lock() {
+                guard.config = initial;
+                guard.tx = tx;
+                guard.wake_ui = wake_ui;
+            }
+
+            spawn_tap_thread();
+
+            Self { state }
+        }
+
+        pub fn ensure_running(&self) {
+            spawn_tap_thread();
+        }
+
+        pub fn update_config(&self, config: HotkeyConfig) {
+            if let Ok(mut state) = self.state.lock() {
+                state.config = config;
+            }
+        }
+
+        pub fn set_capturing(&self, capturing: bool) {
+            if let Ok(mut state) = self.state.lock() {
+                state.capturing = capturing;
+            }
+        }
+    }
+
+    fn spawn_tap_thread() {
+        if TAP_RUNNING.swap(true, Ordering::SeqCst) {
+            return; // Already alive; a second tap would double-fire shortcuts.
+        }
+        let spawned = thread::Builder::new()
+            .name("mukhlay-macos-hotkeys".into())
+            .spawn(|| {
+                let run_loop = CFRunLoop::get_current();
+                let tap = match CGEventTap::new(
+                        CGEventTapLocation::Session,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        vec![CGEventType::KeyDown],
+                        |_proxy, kind, event| {
+                            // macOS disables a tap whose callback is ever too
+                            // slow, or on certain user input. Re-arm it and
+                            // carry on instead of dying silently.
+                            if matches!(
+                                kind,
+                                CGEventType::TapDisabledByTimeout
+                                    | CGEventType::TapDisabledByUserInput
+                            ) {
+                                let port = TAP_PORT.load(Ordering::SeqCst);
+                                if port != 0 {
+                                    unsafe {
+                                        CGEventTapEnable(port as *const c_void, true);
+                                    }
+                                }
+                                return None;
+                            }
+                            let mut suppress = false;
+                            let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u32;
+                            let flags = event.get_flags();
+                            let ctrl = flags.contains(CGEventFlags::CGEventFlagControl);
+                            let alt = flags.contains(CGEventFlags::CGEventFlagAlternate);
+                            let shift = flags.contains(CGEventFlags::CGEventFlagShift);
+                            let cmd = flags.contains(CGEventFlags::CGEventFlagCommand);
+
+                            if let Some(state) = HOOK_STATE.get() {
+                                if let Ok(mut state) = state.lock() {
+                                    if state.capturing {
+                                        state.capturing = false;
+                                        let _ = state.tx.send(HotkeyEvent::Captured(
+                                            Shortcut::combo(ctrl, alt, shift, cmd, keycode),
+                                        ));
+                                        (state.wake_ui)();
+                                        suppress = true;
+                                    } else if matches(&state.config.start, keycode, ctrl, alt, shift, cmd) {
+                                        let _ = state.tx.send(HotkeyEvent::StartPressed);
+                                        (state.wake_ui)();
+                                        suppress = state.config.suppress;
+                                    } else if !state.config.toggle_mode
+                                        && matches(&state.config.stop, keycode, ctrl, alt, shift, cmd)
+                                    {
+                                        let _ = state.tx.send(HotkeyEvent::StopPressed);
+                                        (state.wake_ui)();
+                                        suppress = state.config.suppress;
+                                    }
+                                }
+                            }
+                            if suppress {
+                                let swallowed = event.clone();
+                                swallowed.set_type(CGEventType::Null);
+                                Some(swallowed)
+                            } else {
+                                None
+                            }
+                        },
+                ) {
+                    Ok(tap) => tap,
+                    Err(_) => {
+                        // Almost always a missing Input Monitoring /
+                        // Accessibility grant. Do not panic: the UI banner
+                        // explains it, and ensure_running() retries after
+                        // the user grants permission.
+                        log::error!(
+                            "Could not create macOS keyboard event tap; grant Input Monitoring and Accessibility to Mukhlay, then relaunch"
+                        );
+                        TAP_RUNNING.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                TAP_PORT.store(
+                    tap.mach_port.as_concrete_TypeRef() as usize,
+                    Ordering::SeqCst,
+                );
+                let source = match tap.mach_port.create_runloop_source(0) {
+                    Ok(source) => source,
+                    Err(_) => {
+                        log::error!("Could not create event tap run loop source");
+                        TAP_PORT.store(0, Ordering::SeqCst);
+                        TAP_RUNNING.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                unsafe { run_loop.add_source(&source, kCFRunLoopCommonModes) };
+                tap.enable();
+                CFRunLoop::run_current();
+                TAP_PORT.store(0, Ordering::SeqCst);
+                TAP_RUNNING.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            log::error!("Failed to spawn macOS hotkey thread");
+            TAP_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn matches(sc: &Shortcut, keycode: u32, ctrl: bool, alt: bool, shift: bool, cmd: bool) -> bool {
+        sc.vk == keycode && sc.ctrl == ctrl && sc.alt == alt && sc.shift == shift && sc.win == cmd
     }
 }
 

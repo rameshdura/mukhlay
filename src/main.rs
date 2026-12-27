@@ -5,6 +5,7 @@ mod caret;
 mod config;
 mod hotkeys;
 mod model_manager;
+mod permissions;
 mod startup;
 mod stt;
 mod text_render;
@@ -34,6 +35,7 @@ enum WorkerEvent {
     DownloadProgress(DownloadProgress),
     ModelReady(Result<IndicConformerStt, String>),
     Transcribed(Result<String, String>),
+    Typed(Result<(), String>),
     TrayToggleListening,
 }
 
@@ -84,13 +86,26 @@ impl MukhlayApp {
             AppPhase::ModelMissing
         };
 
-        let mut state = UiState::new(config, initial_phase.clone(), license_text);
+        let mut state = UiState::new(
+            config,
+            initial_phase.clone(),
+            license_text,
+            model_paths.status(),
+        );
+
+        let perm = permissions::status();
+        if !perm.all_granted() {
+            state.status_message = format!(
+                "macOS permission missing: {}. Grant it above, then quit fully and relaunch.",
+                perm.missing_summary()
+            );
+        }
 
         if initial_phase == AppPhase::LoadingModel {
             spawn_load_model(model_paths.clone(), worker_tx.clone(), cc.egui_ctx.clone());
         } else {
             state.status_message =
-                "Click 'Download Model' to fetch IndicConformer Nepali Large v1.1.0 (126 MB)."
+                "Speech model not downloaded yet - use Download Model in Setup checks (126 MB)."
                     .into();
         }
 
@@ -242,12 +257,19 @@ impl MukhlayApp {
     fn trigger_download(&mut self, ctx: &egui::Context) {
         if matches!(
             self.state.phase,
-            AppPhase::DownloadingModel | AppPhase::LoadingModel
+            AppPhase::DownloadingModel
+                | AppPhase::LoadingModel
+                | AppPhase::Listening
+                | AppPhase::Transcribing
         ) {
             return;
         }
         self.state.phase = AppPhase::DownloadingModel;
-        self.state.status_message = "Downloading model from dl.yohostudios.com...".into();
+        self.state.status_message = if self.state.model_status.ready {
+            "Verifying model files...".into()
+        } else {
+            "Downloading model from dl.yohostudios.com...".into()
+        };
         let paths = self.model_paths.clone();
         let tx = self.worker_tx.clone();
         let ctx_clone = ctx.clone();
@@ -329,6 +351,7 @@ impl eframe::App for MukhlayApp {
                 }
                 WorkerEvent::ModelReady(res) => {
                     self.state.download_progress = None;
+                    self.state.model_status = self.model_paths.status();
                     match res {
                         Ok(model) => {
                             self.stt = Some(Arc::new(Mutex::new(model)));
@@ -343,6 +366,15 @@ impl eframe::App for MukhlayApp {
                         }
                     }
                 }
+                WorkerEvent::Typed(res) => match res {
+                    Ok(()) => {
+                        self.state.status_message =
+                            "Inserted at cursor in active window.".into();
+                    }
+                    Err(e) => {
+                        self.state.status_message = format!("Typing failed: {e}");
+                    }
+                },
                 WorkerEvent::TrayToggleListening => match self.state.phase {
                     AppPhase::Ready => self.start_listening(ctx),
                     AppPhase::Listening => self.stop_and_transcribe(ctx),
@@ -358,16 +390,27 @@ impl eframe::App for MukhlayApp {
                     match res {
                         Ok(text) => {
                             self.state.last_transcript = text.clone();
-                            if text.is_empty() {
+                            if text.trim().is_empty() {
                                 self.state.status_message = "No speech detected.".into();
-                            } else if let Err(e) = typer::type_text(
-                                &text,
-                                self.state.config.typing_mode,
-                                self.state.config.append_space,
-                            ) {
-                                self.state.status_message = format!("Typing failed: {e}");
                             } else {
-                                self.state.status_message = "Typed into active window.".into();
+                                // Insert on a worker thread after a short
+                                // delay: the floating pill must close and
+                                // keyboard focus must be back in the user's
+                                // app (at their cursor) before Cmd+V lands,
+                                // otherwise the text goes to Mukhlay itself.
+                                self.state.status_message =
+                                    "Inserting text at cursor...".into();
+                                let mode = self.state.config.typing_mode;
+                                let append_space = self.state.config.append_space;
+                                let tx = self.worker_tx.clone();
+                                let ctx_clone = ctx.clone();
+                                thread::spawn(move || {
+                                    thread::sleep(Duration::from_millis(220));
+                                    let res = typer::type_text(&text, mode, append_space)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(WorkerEvent::Typed(res));
+                                    ctx_clone.request_repaint();
+                                });
                             }
                         }
                         Err(err) => {
@@ -408,6 +451,10 @@ impl eframe::App for MukhlayApp {
                     .with_decorations(false)
                     .with_transparent(false)
                     .with_always_on_top()
+                    // Never take keyboard focus: the user's cursor must stay
+                    // in the app they are dictating into, or the transcribed
+                    // text would be typed into Mukhlay instead.
+                    .with_active(false)
                     .with_mouse_passthrough(true)
                     .with_taskbar(false)
                     .with_resizable(false)
@@ -433,6 +480,56 @@ impl eframe::App for MukhlayApp {
                 UiAction::SaveConfig(cfg) => self.save_config(cfg),
                 UiAction::DownloadModel => self.trigger_download(ctx),
                 UiAction::HideToTray => self.hide_to_tray(ctx),
+                UiAction::RequestInputMonitoring => {
+                    let perm = permissions::request_input_monitoring();
+                    self.state.status_message = if perm.input_monitoring {
+                        "Input Monitoring granted. Quit Mukhlay fully and relaunch it.".into()
+                    } else {
+                        "Enable Mukhlay under Input Monitoring, then quit fully and relaunch."
+                            .into()
+                    };
+                }
+                UiAction::RequestAccessibility => {
+                    let perm = permissions::request_accessibility();
+                    self.hotkey_mgr.ensure_running();
+                    self.state.status_message =
+                        if perm.accessibility && perm.post_event {
+                            "Accessibility granted. Shortcut listener restarted.".into()
+                        } else {
+                            "Enable Mukhlay under Accessibility in System Settings."
+                                .into()
+                        };
+                }
+                UiAction::RecheckPermissions => {
+                    // Recheck everything in Setup checks: model files,
+                    // permissions, and microphone devices.
+                    self.state.model_status = self.model_paths.status();
+                    self.state.input_devices = audio::list_input_devices();
+                    if self.state.model_status.ready
+                        && matches!(
+                            self.state.phase,
+                            AppPhase::ModelMissing | AppPhase::Error(_)
+                        )
+                    {
+                        self.state.phase = AppPhase::LoadingModel;
+                        spawn_load_model(
+                            self.model_paths.clone(),
+                            self.worker_tx.clone(),
+                            ctx.clone(),
+                        );
+                    }
+                    let perm = permissions::status();
+                    if perm.all_granted() {
+                        self.hotkey_mgr.ensure_running();
+                        self.state.status_message =
+                            "Setup rechecked. Shortcut listener restarted.".into();
+                    } else {
+                        self.state.status_message = format!(
+                            "Still missing: {}. Input Monitoring needs a full quit and relaunch.",
+                            perm.missing_summary()
+                        );
+                    }
+                }
                 UiAction::QuitApp => {
                     self.should_quit.store(true, Ordering::SeqCst);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);

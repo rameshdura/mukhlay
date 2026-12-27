@@ -1,34 +1,49 @@
-# macOS Porting Guide for Mukhlay
+# Mukhlay on macOS
 
-This project is already structured so that `cargo check` and `cargo build` compile on macOS out of the box (Windows-only crates are gated under `[target.'cfg(windows)'.dependencies]` in `Cargo.toml`, and OS-specific modules have `#[cfg(not(windows))]` stubs).
+Status: **working end to end** on Apple Silicon (verified 2026-12-27):
+global shortcut, floating waveform pill, transcription, and paste at the
+active cursor in other apps.
 
-## Already Cross-Platform (No Changes Needed)
-- `src/audio.rs` — `cpal` (CoreAudio on macOS) + `rubato` 16 kHz mono resampling + live RMS level
-- `src/stt.rs` — `ort` ONNX Runtime + NeMo 80-bin log-mel fbank + CTC greedy decoder
-- `src/model_manager.rs` — Downloads `model.int8.onnx`, `tokens.txt`, `LICENSE.txt` to `~/Library/Application Support/Mukhlay/models/indicconformer-ne-1.1.0/`
-- `src/text_render.rs` — `cosmic-text` (`rustybuzz`) Devanagari shaping with embedded `assets/fonts/Mukta-Regular.ttf`
-- `src/ui.rs` — `eframe`/`egui` Settings UI (System/Dark/Light theme) + floating voice-activity waves bar
-- `src/main.rs` — Tray icon (`tray-icon`), worker threads, 120s auto-stop timer
+## How it works
 
-## 4 Modules to Implement for `#[cfg(target_os = "macos")]`
+- `src/hotkeys.rs` — CoreGraphics `CGEventTap` global shortcuts (default
+  F9/F10; on a MacBook use Fn+F9 / Fn+F10 unless F-keys are set as standard
+  function keys). The tap re-enables itself if macOS disables it.
+- `src/permissions.rs` — checks/requests Input Monitoring, Accessibility,
+  and post-event access; the Setup checks card in the UI shows the state of
+  each grant plus the speech-model download and microphone.
+- `src/typer.rs` — text insertion. Clipboard Paste (pasteboard swap +
+  synthetic Cmd+V, previous clipboard restored) is the macOS default;
+  Direct Unicode CGEvents are the fallback.
+- `src/model_manager.rs` — downloads `model.int8.onnx`, `tokens.txt`, and
+  `LICENSE.txt` to
+  `~/Library/Application Support/Mukhlay/models/indicconformer-ne-1.1.0/`,
+  with size/integrity validation before a file is accepted.
+- `src/audio.rs`, `src/stt.rs`, `src/text_render.rs`, `src/ui.rs` —
+  cross-platform (cpal/CoreAudio, ort ONNX, cosmic-text Devanagari shaping,
+  eframe/egui UI). The waveform pill never takes keyboard focus, so the
+  cursor stays in the app being dictated into.
 
-1. **`src/hotkeys.rs`**
-   - Implement `HotkeyManager` using CoreGraphics `CGEventTap` (`core-graphics` crate) on a dedicated `CFRunLoop` thread.
-   - Note: `src/config.rs` currently uses Windows Virtual-Key (`vk`) defaults (`0x78` = F9, `0x79` = F10) and `vk_name()`. Update `config.rs` with `#[cfg(target_os = "macos")]` keycode defaults (`CGKeyCode`: F9 = `101`, F10 = `109`) and `vk_name()` mappings for macOS `CGKeyCode` values (and display `Cmd` instead of `Win` for the Super/Command modifier).
-   - Requires **Accessibility** (or **Input Monitoring**) permission in *System Settings → Privacy & Security*.
+## Packaging
 
-2. **`src/typer.rs`**
-   - Implement `type_text_impl` using `CGEvent::new_keyboard_event` + `CGEventKeyboardSetUnicodeString` + `CGEventPost(CGEventTapLocation::HID)` for Unicode Devanagari injection, and `Cmd+V` (`kCGEventFlagMaskCommand` + keycode `9`) for `ClipboardPaste` fallback.
+```sh
+./installer/macos/package.sh        # dist/Mukhlay.app
+bash installer/macos/make-dmg.sh    # dist/Mukhlay-<version>-macos-arm64.dmg
+```
 
-3. **`src/startup.rs`**
-   - Implement `set_launch_on_startup(enabled)` by writing/removing `~/Library/LaunchAgents/com.yohostudio.mukhlay.plist` pointing to `std::env::current_exe()` with `"--minimized"`.
+The DMG contains the app, an Applications shortcut, and `INSTALL.txt`
+(Gatekeeper first-launch steps + permission setup for recipients).
 
-4. **`src/caret.rs`**
-   - Implement `get_pill_anchor_physical` using macOS Accessibility (`AXUIElementCopyAttributeValue` for `kAXSelectedTextRangeAttribute` / `kAXBoundsForRangeParameterizedAttribute`), falling back to `CGEvent` mouse location.
+Signing: ad-hoc by default, which makes macOS treat every rebuild as a new
+app — Input Monitoring / Accessibility grants must be re-added after each
+rebuild. Set `MUKHLAY_SIGN_IDENTITY` to a stable Apple Development identity
+to keep grants. The DMG is not notarized; public distribution needs
+Developer ID signing + notarization.
 
-## macOS App Bundle & Permissions
-- Convert `assets/icon.png` into `AppIcon.icns` (`iconutil -c icns`).
-- Package as `Mukhlay.app` with `Info.plist` including:
-  - `NSMicrophoneUsageDescription` (required for microphone access on macOS)
-  - `LSUIElement` (optional `true` if you want menu-bar-only utility behavior without a Dock icon)
-- Package as `Mukhlay-Setup-0.1.0.dmg` using `hdiutil` or `cargo-bundle`.
+## Remaining work
+
+1. `src/startup.rs` — launch-at-login on macOS (LaunchAgent plist) is still
+   a stub; the checkbox is hidden on macOS.
+2. `src/caret.rs` — pill anchoring at the text caret via Accessibility;
+   currently falls back to a fixed/mouse-based position.
+3. Universal (arm64 + x86_64) build and notarization for public release.

@@ -23,6 +23,47 @@ pub struct DownloadProgress {
     pub total_bytes: Option<u64>,
 }
 
+/// Minimum plausible sizes. A file below its floor is treated as a
+/// truncated/corrupt download and fetched again, never loaded.
+pub const MODEL_MIN_BYTES: u64 = 10 * 1024 * 1024;
+pub const TOKENS_MIN_BYTES: u64 = 100;
+pub const LICENSE_MIN_BYTES: u64 = 10;
+
+/// Snapshot of the on-disk model files, for the Setup checks card.
+#[derive(Debug, Clone)]
+pub struct ModelStatus {
+    /// Model + tokens present and plausibly complete (license is not blocking).
+    pub ready: bool,
+    pub model_bytes: u64,
+    pub tokens_bytes: u64,
+    pub license_bytes: u64,
+    /// Human names of missing/incomplete files, e.g. "model.int8.onnx".
+    pub missing: Vec<&'static str>,
+    /// A leftover `.part` file from an interrupted download.
+    pub partial_download: bool,
+}
+
+impl ModelStatus {
+    pub fn detail(&self) -> String {
+        if self.ready {
+            format!(
+                "Downloaded ({:.1} MB)",
+                self.model_bytes as f64 / (1024.0 * 1024.0)
+            )
+        } else if self.partial_download {
+            "Download interrupted — resume it".to_string()
+        } else if self.missing.is_empty() {
+            "Not downloaded".to_string()
+        } else {
+            format!("Missing: {}", self.missing.join(", "))
+        }
+    }
+}
+
+fn file_len(path: &PathBuf) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
 impl ModelPaths {
     pub fn resolve() -> Result<Self> {
         let base = BaseDirs::new().context("Failed to resolve local app data directory")?;
@@ -39,14 +80,45 @@ impl ModelPaths {
         })
     }
 
+    pub fn status(&self) -> ModelStatus {
+        let model_bytes = file_len(&self.model_onnx);
+        let tokens_bytes = file_len(&self.tokens_txt);
+        let license_bytes = file_len(&self.license_txt);
+        let mut missing = Vec::new();
+        if model_bytes < MODEL_MIN_BYTES {
+            missing.push("model.int8.onnx");
+        }
+        if tokens_bytes < TOKENS_MIN_BYTES {
+            missing.push("tokens.txt");
+        }
+        if license_bytes < LICENSE_MIN_BYTES {
+            missing.push("LICENSE.txt");
+        }
+        let partial_download = [&self.model_onnx, &self.tokens_txt, &self.license_txt]
+            .iter()
+            .any(|p| p.with_extension("part").exists());
+        ModelStatus {
+            ready: model_bytes >= MODEL_MIN_BYTES && tokens_bytes >= TOKENS_MIN_BYTES,
+            model_bytes,
+            tokens_bytes,
+            license_bytes,
+            missing,
+            partial_download,
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
-        let model_ok = fs::metadata(&self.model_onnx)
-            .map(|m| m.len() > 10 * 1024 * 1024)
-            .unwrap_or(false);
-        let tokens_ok = fs::metadata(&self.tokens_txt)
-            .map(|m| m.len() > 100)
-            .unwrap_or(false);
-        model_ok && tokens_ok
+        self.status().ready
+    }
+
+    /// Remove leftover `.part` files from interrupted downloads.
+    pub fn cleanup_partial_downloads(&self) {
+        for path in [&self.model_onnx, &self.tokens_txt, &self.license_txt] {
+            let part = path.with_extension("part");
+            if part.exists() {
+                let _ = fs::remove_file(part);
+            }
+        }
     }
 
     pub fn ensure_downloaded<F>(&self, mut on_progress: F) -> Result<()>
@@ -54,11 +126,12 @@ impl ModelPaths {
         F: FnMut(DownloadProgress),
     {
         fs::create_dir_all(&self.dir)?;
+        self.cleanup_partial_downloads();
 
         let items = [
-            ("tokens.txt", TOKENS_URL, &self.tokens_txt, 100u64),
-            ("LICENSE.txt", LICENSE_URL, &self.license_txt, 10u64),
-            ("model.int8.onnx", MODEL_URL, &self.model_onnx, 10 * 1024 * 1024),
+            ("tokens.txt", TOKENS_URL, &self.tokens_txt, TOKENS_MIN_BYTES),
+            ("LICENSE.txt", LICENSE_URL, &self.license_txt, LICENSE_MIN_BYTES),
+            ("model.int8.onnx", MODEL_URL, &self.model_onnx, MODEL_MIN_BYTES),
         ];
 
         let client = reqwest::blocking::Client::builder()
@@ -72,9 +145,18 @@ impl ModelPaths {
             if already_ok {
                 continue;
             }
-            download_file(&client, name, url, dest, &mut on_progress)?;
+            download_file(&client, name, url, dest, min_size, &mut on_progress)?;
         }
 
+        // Final verification: every file must be present and complete
+        // before the model is handed to the loader.
+        let status = self.status();
+        if !status.ready || !status.missing.is_empty() {
+            anyhow::bail!(
+                "Model download incomplete: {}",
+                status.missing.join(", ")
+            );
+        }
         Ok(())
     }
 }
@@ -84,6 +166,7 @@ fn download_file<F>(
     name: &str,
     url: &str,
     dest: &PathBuf,
+    min_size: u64,
     on_progress: &mut F,
 ) -> Result<()>
 where
@@ -117,6 +200,17 @@ where
     }
     file.flush()?;
     drop(file);
+
+    // Integrity check: a short read or an HTML error page must never
+    // replace a good file or count as a finished download.
+    let complete = downloaded >= min_size
+        && total_bytes.map(|t| downloaded >= t).unwrap_or(true);
+    if !complete {
+        let _ = fs::remove_file(&part_path);
+        anyhow::bail!(
+            "Download of {name} was incomplete ({downloaded} bytes); please retry"
+        );
+    }
 
     if dest.exists() {
         let _ = fs::remove_file(dest);

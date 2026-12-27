@@ -1,6 +1,6 @@
 use crate::audio;
 use crate::config::{AppConfig, Shortcut, ThemeMode, TypingMode};
-use crate::model_manager::DownloadProgress;
+use crate::model_manager::{DownloadProgress, ModelStatus};
 use crate::text_render::ShapedTextRenderer;
 use eframe::egui;
 
@@ -31,6 +31,9 @@ pub enum UiAction {
     DownloadModel,
     HideToTray,
     QuitApp,
+    RequestInputMonitoring,
+    RequestAccessibility,
+    RecheckPermissions,
 }
 
 pub struct UiState {
@@ -42,6 +45,7 @@ pub struct UiState {
     pub last_transcript: String,
     pub status_message: String,
     pub download_progress: Option<DownloadProgress>,
+    pub model_status: ModelStatus,
     pub input_devices: Vec<String>,
     pub license_text: Option<String>,
     pub show_license: bool,
@@ -51,7 +55,12 @@ pub struct UiState {
 }
 
 impl UiState {
-    pub fn new(config: AppConfig, phase: AppPhase, license_text: Option<String>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        phase: AppPhase,
+        license_text: Option<String>,
+        model_status: ModelStatus,
+    ) -> Self {
         Self {
             config,
             phase,
@@ -61,6 +70,7 @@ impl UiState {
             last_transcript: String::new(),
             status_message: String::new(),
             download_progress: None,
+            model_status,
             input_devices: audio::list_input_devices(),
             license_text,
             show_license: false,
@@ -192,6 +202,53 @@ fn card_frame(p: &ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::same(14))
 }
 
+/// Button whose label never wraps onto a second line: the button grows
+/// to fit its text instead of squeezing it when space is tight.
+fn no_wrap_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text).wrap_mode(egui::TextWrapMode::Extend)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    Ok,
+    Missing,
+    Busy,
+}
+
+/// One row of the Setup checks card. Returns true if its action button
+/// was clicked. `button` is (label, enabled).
+fn check_row(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    state: CheckState,
+    label: &str,
+    detail: &str,
+    button: Option<(&str, bool)>,
+) -> bool {
+    let (icon, icon_color) = match state {
+        CheckState::Ok => ("\u{2713}", egui::Color32::from_rgb(16, 185, 129)),
+        CheckState::Missing => ("\u{2717}", egui::Color32::from_rgb(220, 38, 38)),
+        CheckState::Busy => ("\u{2026}", egui::Color32::from_rgb(96, 165, 250)),
+    };
+    ui.label(egui::RichText::new(icon).strong().color(icon_color));
+    ui.add(
+        egui::Label::new(egui::RichText::new(label).color(p.text_primary))
+            .wrap_mode(egui::TextWrapMode::Extend),
+    );
+    ui.label(egui::RichText::new(detail).size(12.5).color(p.text_muted));
+    let clicked = match button {
+        Some((text, enabled)) => ui
+            .add_enabled(enabled, no_wrap_button(text))
+            .clicked(),
+        None => {
+            ui.label("");
+            false
+        }
+    };
+    ui.end_row();
+    clicked
+}
+
 fn status_pill_colors(phase: &AppPhase, is_dark: bool) -> (egui::Color32, egui::Color32, String) {
     match phase {
         AppPhase::ModelMissing => (
@@ -255,29 +312,34 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             .strong()
                             .color(p.text_primary),
                     );
-                    ui.label(
-                        egui::RichText::new("Nepali Voice Typing • IndicConformer v1.1.0")
-                            .size(12.0)
-                            .color(p.text_muted),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Nepali Voice Typing • IndicConformer v1.1.0")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
                     );
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match state.phase {
                         AppPhase::Ready => {
-                            let btn = egui::Button::new(
+                            let btn = no_wrap_button(
                                 egui::RichText::new("Start Listening").strong().color(p.accent_fg),
                             )
-                            .fill(p.accent);
+                            .fill(p.accent)
+                            .min_size(egui::vec2(136.0, 30.0));
                             if ui.add(btn).clicked() {
                                 actions.push(UiAction::StartListening);
                             }
                         }
                         AppPhase::Listening => {
-                            let btn = egui::Button::new(
+                            let btn = no_wrap_button(
                                 egui::RichText::new("Stop & Transcribe").strong().color(egui::Color32::WHITE),
                             )
-                            .fill(egui::Color32::from_rgb(220, 38, 38));
+                            .fill(egui::Color32::from_rgb(220, 38, 38))
+                            .min_size(egui::vec2(150.0, 30.0));
                             if ui.add(btn).clicked() {
                                 actions.push(UiAction::StopListening);
                             }
@@ -303,7 +365,12 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         .corner_radius(egui::CornerRadius::same(12))
                         .inner_margin(egui::Margin::symmetric(10, 4))
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(pill_text).color(pill_fg).size(12.5).strong());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(pill_text).color(pill_fg).size(12.5).strong(),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
                         });
                 });
             });
@@ -332,6 +399,165 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
             ui.add_space(10.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| {
+                // Setup checks: model download, macOS permissions, microphone.
+                // Always visible so the state of every requirement is obvious.
+                let perm = crate::permissions::status();
+                let model_busy = matches!(
+                    state.phase,
+                    AppPhase::DownloadingModel | AppPhase::LoadingModel
+                );
+                let model_ok = state.model_status.ready && !model_busy;
+                let mic_ok = !state.input_devices.is_empty();
+                let all_ok = model_ok && perm.all_granted() && mic_ok;
+                card_frame(&p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Setup checks")
+                                    .strong()
+                                    .size(13.5)
+                                    .color(p.text_primary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                        let (summary, summary_color) = if all_ok {
+                            ("All good", egui::Color32::from_rgb(16, 185, 129))
+                        } else if model_busy {
+                            ("Working\u{2026}", egui::Color32::from_rgb(96, 165, 250))
+                        } else {
+                            ("Needs attention", egui::Color32::from_rgb(220, 38, 38))
+                        };
+                        ui.label(
+                            egui::RichText::new(summary).size(12.5).strong().color(summary_color),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(no_wrap_button("Recheck")).clicked() {
+                                actions.push(UiAction::RecheckPermissions);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    egui::Grid::new("setup_checks_grid")
+                        .num_columns(4)
+                        .spacing([10.0, 6.0])
+                        .show(ui, |ui| {
+                            // Speech model download / integrity
+                            let (model_state, model_detail, model_btn) = match state.phase {
+                                AppPhase::DownloadingModel => (
+                                    CheckState::Busy,
+                                    "Downloading\u{2026}".to_string(),
+                                    Some(("Downloading", false)),
+                                ),
+                                AppPhase::LoadingModel => (
+                                    CheckState::Busy,
+                                    format!("{} \u{00b7} loading", state.model_status.detail()),
+                                    None,
+                                ),
+                                _ if state.model_status.ready => (
+                                    CheckState::Ok,
+                                    state.model_status.detail(),
+                                    Some((
+                                        "Verify",
+                                        !matches!(
+                                            state.phase,
+                                            AppPhase::Listening | AppPhase::Transcribing
+                                        ),
+                                    )),
+                                ),
+                                _ => (
+                                    CheckState::Missing,
+                                    state.model_status.detail(),
+                                    Some(("Download Model", true)),
+                                ),
+                            };
+                            if check_row(
+                                ui,
+                                &p,
+                                model_state,
+                                "Speech model",
+                                &model_detail,
+                                model_btn,
+                            ) {
+                                actions.push(UiAction::DownloadModel);
+                            }
+
+                            if cfg!(target_os = "macos") {
+                                if check_row(
+                                    ui,
+                                    &p,
+                                    if perm.input_monitoring {
+                                        CheckState::Ok
+                                    } else {
+                                        CheckState::Missing
+                                    },
+                                    "Input Monitoring",
+                                    if perm.input_monitoring {
+                                        "Shortcut works in other apps"
+                                    } else {
+                                        "Needed for the global shortcut"
+                                    },
+                                    if perm.input_monitoring {
+                                        None
+                                    } else {
+                                        Some(("Grant", true))
+                                    },
+                                ) {
+                                    actions.push(UiAction::RequestInputMonitoring);
+                                }
+
+                                let typing_ok = perm.accessibility && perm.post_event;
+                                if check_row(
+                                    ui,
+                                    &p,
+                                    if typing_ok {
+                                        CheckState::Ok
+                                    } else {
+                                        CheckState::Missing
+                                    },
+                                    "Accessibility",
+                                    if typing_ok {
+                                        "Can type into other apps"
+                                    } else {
+                                        "Needed to paste at the cursor"
+                                    },
+                                    if typing_ok { None } else { Some(("Grant", true)) },
+                                ) {
+                                    actions.push(UiAction::RequestAccessibility);
+                                }
+                            }
+
+                            let mic_detail = if mic_ok {
+                                format!("{} input device(s) found", state.input_devices.len())
+                            } else {
+                                "No input device found".to_string()
+                            };
+                            if check_row(
+                                ui,
+                                &p,
+                                if mic_ok { CheckState::Ok } else { CheckState::Missing },
+                                "Microphone",
+                                &mic_detail,
+                                Some(("Refresh", true)),
+                            ) {
+                                state.input_devices = audio::list_input_devices();
+                            }
+                        });
+
+                    if cfg!(target_os = "macos") && !perm.input_monitoring {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "After granting Input Monitoring, quit Mukhlay fully (menu bar icon, not just closing this window) and relaunch it.",
+                            )
+                            .small()
+                            .color(p.text_muted),
+                        );
+                    }
+                });
+                ui.add_space(10.0);
+
                 // Shortcuts Card
                 card_frame(&p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -344,13 +570,13 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         .show(ui, |ui| {
                             ui.label(egui::RichText::new("Start Voice Typing").color(p.text_primary));
                             let start_label = if state.capture_target == CaptureTarget::Start {
-                                "Press any key or combo...".to_string()
+                                "Press a key\u{2026}".to_string()
                             } else {
                                 state.config.start_shortcut.display_name()
                             };
                             if ui
                                 .add(
-                                    egui::Button::new(egui::RichText::new(start_label).monospace().color(p.text_primary))
+                                    no_wrap_button(egui::RichText::new(start_label).monospace().color(p.text_primary))
                                         .min_size(egui::vec2(160.0, 26.0)),
                                 )
                                 .clicked()
@@ -373,13 +599,13 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             ui.label(egui::RichText::new("Stop & Transcribe").color(stop_label_color));
                             ui.add_enabled_ui(!state.config.toggle_mode, |ui| {
                                 let stop_label = if state.capture_target == CaptureTarget::Stop {
-                                    "Press any key or combo...".to_string()
+                                    "Press a key\u{2026}".to_string()
                                 } else {
                                     state.config.stop_shortcut.display_name()
                                 };
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new(stop_label).monospace().color(stop_label_color))
+                                        no_wrap_button(egui::RichText::new(stop_label).monospace().color(stop_label_color))
                                             .min_size(egui::vec2(160.0, 26.0)),
                                     )
                                     .clicked()
@@ -431,7 +657,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     ui.label(egui::RichText::new("Audio & System").strong().size(13.5).color(p.text_primary));
                     ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Microphone").color(p.text_primary));
                         let selected_name = state
                             .config
@@ -439,7 +665,7 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                             .clone()
                             .unwrap_or_else(|| "System Default".to_string());
                         egui::ComboBox::from_id_salt("mic_select")
-                            .width(280.0)
+                            .width((ui.available_width() - 190.0).clamp(180.0, 300.0))
                             .selected_text(selected_name)
                             .show_ui(ui, |ui| {
                                 if ui
@@ -457,28 +683,38 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                                     }
                                 }
                             });
-                        if ui.button("Refresh").clicked() {
+                        if ui.add(no_wrap_button("Refresh")).clicked() {
                             state.input_devices = audio::list_input_devices();
                         }
                     });
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Typing Mode").color(p.text_primary));
+                        let unicode_label = if cfg!(target_os = "macos") {
+                            "Direct Unicode"
+                        } else {
+                            "SendInput Unicode"
+                        };
+                        let paste_label = if cfg!(target_os = "macos") {
+                            "Clipboard Paste (recommended)"
+                        } else {
+                            "Clipboard Paste"
+                        };
                         if ui
-                            .radio_value(&mut state.config.typing_mode, TypingMode::SendInputUnicode, "SendInput Unicode")
+                            .radio_value(&mut state.config.typing_mode, TypingMode::ClipboardPaste, paste_label)
                             .changed()
                         {
                             config_dirty = true;
                         }
                         if ui
-                            .radio_value(&mut state.config.typing_mode, TypingMode::ClipboardPaste, "Clipboard Paste")
+                            .radio_value(&mut state.config.typing_mode, TypingMode::SendInputUnicode, unicode_label)
                             .changed()
                         {
                             config_dirty = true;
                         }
                     });
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(egui::RichText::new("Theme").color(p.text_primary));
                         if ui
                             .radio_value(&mut state.config.theme_mode, ThemeMode::System, "System")
@@ -507,9 +743,10 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                         config_dirty = true;
                     }
 
-                    if ui
-                        .checkbox(&mut state.config.launch_on_startup, "Start automatically with Windows (in system tray)")
-                        .changed()
+                    if cfg!(windows)
+                        && ui
+                            .checkbox(&mut state.config.launch_on_startup, "Start automatically with Windows (in system tray)")
+                            .changed()
                     {
                         config_dirty = true;
                     }
@@ -530,13 +767,8 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Last Transcription").strong().size(13.5).color(p.text_primary));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Model / License").clicked() {
+                            if ui.add(no_wrap_button("Model / License").small()).clicked() {
                                 state.show_license = !state.show_license;
-                            }
-                            if matches!(state.phase, AppPhase::ModelMissing | AppPhase::Error(_))
-                                && ui.small_button("Download Model").clicked()
-                            {
-                                actions.push(UiAction::DownloadModel);
                             }
                         });
                     });
@@ -572,11 +804,6 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
 
                     if state.show_license {
                         ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button("Verify / Re-download Model").clicked() {
-                                actions.push(UiAction::DownloadModel);
-                            }
-                        });
                         if let Some(lic) = &state.license_text {
                             egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
                                 ui.label(egui::RichText::new(lic).monospace().color(p.text_muted));
@@ -590,20 +817,29 @@ pub fn render_main_ui(ctx: &egui::Context, state: &mut UiState) -> Vec<UiAction>
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let msg = if state.status_message.is_empty() {
-                    "Closing this window keeps Mukhlay running in the system tray."
+                    if cfg!(target_os = "macos") {
+                        "Closing this window keeps Mukhlay running in the menu bar."
+                    } else {
+                        "Closing this window keeps Mukhlay running in the system tray."
+                    }
                 } else {
                     &state.status_message
                 };
-                ui.label(
-                    egui::RichText::new(msg)
-                        .size(11.5)
-                        .color(p.text_muted),
-                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(msg).size(11.5).color(p.text_muted))
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                )
+                .on_hover_text(msg);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Quit").clicked() {
+                    if ui.add(no_wrap_button("Quit").small()).clicked() {
                         actions.push(UiAction::QuitApp);
                     }
-                    if ui.small_button("Hide to Tray").clicked() {
+                    let hide_label = if cfg!(target_os = "macos") {
+                        "Hide to Menu Bar"
+                    } else {
+                        "Hide to Tray"
+                    };
+                    if ui.add(no_wrap_button(hide_label).small()).clicked() {
                         actions.push(UiAction::HideToTray);
                     }
                 });

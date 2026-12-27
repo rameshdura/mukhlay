@@ -18,6 +18,36 @@ To build the Windows installer (`dist/Mukhlay-Setup-0.1.0.exe`) with Inno Setup 
 iscc installer/windows/mukhlay.iss
 ```
 
+## macOS Development Setup
+
+Install the current stable Rust toolchain (including `cargo`) and Xcode Command Line Tools:
+
+```sh
+xcode-select --install
+```
+
+Build and launch the development binary:
+
+```sh
+cargo build
+cargo run
+```
+
+Create a local `Mukhlay.app` bundle for Apple Silicon or Intel (based on the current Mac):
+
+```sh
+./installer/macos/package.sh
+open dist/Mukhlay.app
+```
+
+Build the drag-to-Applications DMG installer (`dist/Mukhlay-<version>-macos-<arch>.dmg`):
+
+```sh
+bash installer/macos/make-dmg.sh
+```
+
+macOS will request microphone access when recording starts. Global shortcuts support single keys and modifier combinations such as `Cmd+Shift+Space`. The app's Setup checks card verifies the speech model download, Input Monitoring (global shortcut), Accessibility (paste at the active cursor), and microphone devices, with Grant/Download/Recheck actions. Text is inserted at the cursor via clipboard paste (recommended) or direct Unicode events. Rebuilds are ad-hoc signed by default, which resets macOS permission grants; set `MUKHLAY_SIGN_IDENTITY` to an Apple Development identity when packaging to keep grants across rebuilds.
+
 ## Platform Roadmap
 - **Windows**: Supported (`Mukhlay-Setup-0.1.0.exe` in Releases).
-- **macOS**: Planned (core audio, STT, config, UI, and text rendering modules are cross-platform; global hotkeys and text injection will be added for macOS).
+- **macOS**: Working end to end (global shortcut, waveform pill, paste at cursor); locally packageable with `installer/macos/package.sh`.

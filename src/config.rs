@@ -48,7 +48,14 @@ impl Shortcut {
             parts.push("Shift".to_string());
         }
         if self.win && !is_win_vk(self.vk) {
-            parts.push("Win".to_string());
+            parts.push(
+                if cfg!(target_os = "macos") {
+                    "Cmd"
+                } else {
+                    "Win"
+                }
+                .to_string(),
+            );
         }
         parts.push(vk_name(self.vk));
         parts.join("+")
@@ -68,7 +75,11 @@ pub fn is_shift_vk(vk: u32) -> bool {
 }
 
 pub fn is_win_vk(vk: u32) -> bool {
-    matches!(vk, 0x5B | 0x5C) // VK_LWIN, VK_RWIN
+    if cfg!(target_os = "macos") {
+        matches!(vk, 0x36 | 0x37) // Right/Left Command
+    } else {
+        matches!(vk, 0x5B | 0x5C) // VK_LWIN, VK_RWIN
+    }
 }
 
 pub fn is_modifier_vk(vk: u32) -> bool {
@@ -76,6 +87,98 @@ pub fn is_modifier_vk(vk: u32) -> bool {
 }
 
 pub fn vk_name(vk: u32) -> String {
+    if cfg!(target_os = "macos") {
+        return match vk {
+            0x00 => "A".into(),
+            0x01 => "S".into(),
+            0x02 => "D".into(),
+            0x03 => "F".into(),
+            0x04 => "H".into(),
+            0x05 => "G".into(),
+            0x06 => "Z".into(),
+            0x07 => "X".into(),
+            0x08 => "C".into(),
+            0x09 => "V".into(),
+            0x0B => "B".into(),
+            0x0C => "Q".into(),
+            0x0D => "W".into(),
+            0x0E => "E".into(),
+            0x0F => "R".into(),
+            0x10 => "Y".into(),
+            0x11 => "T".into(),
+            0x12 => "1".into(),
+            0x13 => "2".into(),
+            0x14 => "3".into(),
+            0x15 => "4".into(),
+            0x16 => "6".into(),
+            0x17 => "5".into(),
+            0x18 => "=".into(),
+            0x19 => "9".into(),
+            0x1A => "7".into(),
+            0x1B => "-".into(),
+            0x1C => "8".into(),
+            0x1D => "0".into(),
+            0x1E => "]".into(),
+            0x1F => "O".into(),
+            0x20 => "U".into(),
+            0x21 => "[".into(),
+            0x22 => "I".into(),
+            0x23 => "P".into(),
+            0x24 => "Enter".into(),
+            0x25 => "L".into(),
+            0x26 => "J".into(),
+            0x27 => "'".into(),
+            0x28 => "K".into(),
+            0x29 => ";".into(),
+            0x2A => "\\".into(),
+            0x2B => ",".into(),
+            0x2C => "/".into(),
+            0x2D => "N".into(),
+            0x2E => "M".into(),
+            0x2F => ".".into(),
+            0x30 => "Tab".into(),
+            0x31 => "Space".into(),
+            0x32 => "`".into(),
+            0x33 => "Backspace".into(),
+            0x35 => "Esc".into(),
+            0x36 => "RightCmd".into(),
+            0x37 => "Cmd".into(),
+            0x38 => "Shift".into(),
+            0x39 => "CapsLock".into(),
+            0x3A => "Option".into(),
+            0x3B => "Ctrl".into(),
+            0x3C => "RightShift".into(),
+            0x3D => "RightOption".into(),
+            0x3E => "RightCtrl".into(),
+            0x60 => "F5".into(),
+            0x61 => "F6".into(),
+            0x62 => "F7".into(),
+            0x63 => "F3".into(),
+            0x64 => "F8".into(),
+            0x65 => "F9".into(),
+            0x67 => "F11".into(),
+            0x69 => "F13".into(),
+            0x6A => "F16".into(),
+            0x6B => "F14".into(),
+            0x6D => "F10".into(),
+            0x6F => "F12".into(),
+            0x71 => "F15".into(),
+            0x72 => "Help".into(),
+            0x73 => "Home".into(),
+            0x74 => "PageUp".into(),
+            0x75 => "ForwardDelete".into(),
+            0x76 => "F4".into(),
+            0x77 => "End".into(),
+            0x78 => "F2".into(),
+            0x79 => "PageDown".into(),
+            0x7A => "F1".into(),
+            0x7B => "Left".into(),
+            0x7C => "Right".into(),
+            0x7D => "Down".into(),
+            0x7E => "Up".into(),
+            _ => format!("Key({})", vk),
+        };
+    }
     match vk {
         0x08 => "Backspace".into(),
         0x09 => "Tab".into(),
@@ -174,13 +277,20 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            start_shortcut: Shortcut::single(0x78), // F9
-            stop_shortcut: Shortcut::single(0x79),  // F10
+            start_shortcut: Shortcut::single(if cfg!(target_os = "macos") { 101 } else { 0x78 }), // F9
+            stop_shortcut: Shortcut::single(if cfg!(target_os = "macos") { 109 } else { 0x79 }), // F10
             toggle_mode: false,
             suppress_hotkey: true,
             auto_stop_seconds: 120,
             input_device_name: None,
-            typing_mode: TypingMode::SendInputUnicode,
+            // macOS: keycode-0 Unicode CGEvents can be silently dropped by
+            // the receiving app, so pasteboard + Cmd+V is the reliable
+            // default there. Windows SendInput Unicode works fine.
+            typing_mode: if cfg!(target_os = "macos") {
+                TypingMode::ClipboardPaste
+            } else {
+                TypingMode::SendInputUnicode
+            },
             append_space: true,
             launch_on_startup: true,
             theme_mode: ThemeMode::System,

@@ -2807,6 +2807,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "core-foundation 0.9.4",
+ "core-graphics",
  "cosmic-text",
  "cpal",
  "directories",

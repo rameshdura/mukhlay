@@ -1,0 +1,36 @@
+Mukhlay - Nepali Voice Typing for macOS (Apple Silicon)
+========================================================
+
+Install
+-------
+1. Drag Mukhlay into the Applications folder.
+2. Open Mukhlay from Applications.
+
+First launch (macOS security)
+-----------------------------
+This build is not notarized by Apple yet, so macOS may say it cannot
+verify the developer. To open it anyway:
+
+- Right-click (Control-click) Mukhlay in Applications, choose Open,
+  then confirm Open. You only do this once.
+- If that option is not shown: open System Settings > Privacy &
+  Security, scroll down, and click "Open Anyway" next to Mukhlay.
+
+Setup (inside Mukhlay)
+----------------------
+The Setup checks card at the top shows everything Mukhlay needs:
+
+1. Speech model - click Download Model (about 126 MB, one time).
+   After that, voice typing works fully offline.
+2. Input Monitoring - click Grant and enable Mukhlay, so the
+   shortcut works while other apps are focused. Then quit Mukhlay
+   fully (menu bar icon > Exit) and reopen it.
+3. Accessibility - click Grant and enable Mukhlay, so transcribed
+   text can be pasted at your cursor in other apps.
+4. Microphone - allow access when macOS asks.
+
+Use
+---
+Click into any text field, press Fn+F9, speak Nepali, press Fn+F10.
+The text is inserted at your cursor. Shortcuts can be changed in
+Mukhlay settings.
